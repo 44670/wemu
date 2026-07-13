@@ -14,12 +14,16 @@ fn hle_direct_draw_create(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 // HRESULT IDirectDraw::SetCooperativeLevel(this, HWND hwnd, DWORD flags)
 // Mark the associated top-level window as DirectDraw-owned.
 fn hle_ddraw_set_cooperative_level(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let this = arg(emu, 0);
     let hwnd = arg(emu, 1);
-    let marked = emu.hle.mark_window_ddraw_owned(hwnd);
-    trace_ddraw!("ddraw SetCooperativeLevel hwnd={hwnd:08x} marked={marked}");
+    let owner = emu.hle.set_ddraw_object_owner(this, hwnd);
+    let marked = owner != 0;
+    trace_ddraw!(
+        "ddraw SetCooperativeLevel this={this:08x} hwnd={hwnd:08x} owner={owner:08x} marked={marked}"
+    );
     if marked {
         emu.hle.mark_hle_windows_dirty();
-        remove_pending_paint_message(emu, if hwnd == 0 { 0x0002_0001 } else { hwnd });
+        remove_pending_paint_message(emu, owner);
     }
     ret(emu, 0);
     HleResult::Retn(12)
@@ -68,10 +72,15 @@ fn hle_ddraw_enum_modes_continue(emu: &mut Emulator, entry: &HleEntry) -> HleRes
 // HRESULT IDirectDraw::CreateSurface(this, DDSURFACEDESC *desc, IDirectDrawSurface **out, IUnknown *outer)
 // Allocate a fake surface object and guest-visible pixel buffer.
 fn hle_ddraw_create_surface(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let this = arg(emu, 0);
     let desc = arg(emu, 1);
     let out = arg(emu, 2);
     let surf = create_surface(emu, desc).hle();
-    trace_ddraw!("ddraw IDirectDraw::CreateSurface desc={desc:08x} out={out:08x} surf={surf:08x}");
+    let owner = emu.hle.ddraw_object_owner(this);
+    set_directdraw_surface_owner(emu, surf, owner);
+    trace_ddraw!(
+        "ddraw IDirectDraw::CreateSurface this={this:08x} owner={owner:08x} desc={desc:08x} out={out:08x} surf={surf:08x}"
+    );
     if out != 0 {
         emu.memory.write_u32(out, surf).hle();
     }
@@ -114,6 +123,7 @@ fn hle_ddraw_create_palette(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 // HRESULT IDirectDraw::CreateClipper(this, DWORD flags, IDirectDrawClipper **out, IUnknown *outer)
 // Allocate a fake DirectDraw clipper object.
 fn hle_ddraw_create_clipper(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let this = arg(emu, 0);
     let out = arg(emu, 2);
     let obj = emu
         .hle
@@ -121,6 +131,10 @@ fn hle_ddraw_create_clipper(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     emu.memory.write_u32(obj, emu.hle.ddraw_clipper_vtable).hle();
     emu.memory.write_u32(obj + 4, 1).hle();
     emu.memory.write_u32(obj + 8, 0).hle();
+    let owner = emu.hle.ddraw_object_owner(this);
+    if owner != 0 {
+        emu.hle.set_ddraw_clipper_hwnd(obj, owner);
+    }
     if out != 0 {
         emu.memory.write_u32(out, obj).hle();
     }
@@ -133,35 +147,36 @@ fn hle_ddraw_create_clipper(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 fn hle_ddraw_get_display_mode(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let desc = arg(emu, 1);
     if desc != 0 {
-        let surf = create_surface(emu, 0).hle();
-        fill_surface_desc(emu, surf, desc).hle();
+        fill_display_mode_desc(
+            emu,
+            desc,
+            display_width(emu),
+            display_height(emu),
+            display_bpp(emu),
+        )
+        .hle();
     }
     ret(emu, 0);
     HleResult::Retn(8)
 }
 
 // HRESULT IDirectDraw::SetDisplayMode(this, DWORD w, DWORD h, DWORD bpp)
-// Resize the live framebuffer and update fake display pixel depth.
+// Update DirectDraw mode metadata and resize the owner primary surface.
 fn hle_ddraw_set_display_mode(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let this = arg(emu, 0);
     let width = arg(emu, 1).max(1);
     let height = arg(emu, 2).max(1);
     let bpp = arg(emu, 3).max(8);
-    trace_ddraw!("ddraw SetDisplayMode {width}x{height}x{bpp}");
-    emu.hle.ddraw_width = width;
-    emu.hle.ddraw_height = height;
-    emu.hle.ddraw_bpp = bpp;
-    emu.backend.resize(width, height).hle();
+    set_ddraw_display_mode(emu, this, width, height, bpp).hle();
     ret(emu, 0);
     HleResult::Retn(16)
 }
 
 // HRESULT IDirectDraw::RestoreDisplayMode(this)
-// Restore the startup display size and backing framebuffer.
+// Restore default DirectDraw mode metadata without resizing the backend.
 fn hle_ddraw_restore_display_mode(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    emu.hle.ddraw_width = 640;
-    emu.hle.ddraw_height = 480;
-    emu.hle.ddraw_bpp = 16;
-    emu.backend.resize(640, 480).hle();
+    let this = arg(emu, 0);
+    set_ddraw_display_mode(emu, this, 640, 480, 16).hle();
     ret(emu, 0);
     HleResult::Retn(4)
 }
@@ -215,6 +230,7 @@ fn hle_surface_lock(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     if desc != 0 {
         fill_surface_lock_desc(emu, surf, desc, lock_rect).hle();
     }
+    emu.hle.remember_surface_lock(surf, lock_rect);
     if hle_trace_enabled(HLE_TRACE_DDRAW) {
         let surface = read_surface_info(emu, surf).hle();
         let buffer = surface_lock_ptr(surface, lock_rect);
@@ -239,6 +255,12 @@ fn hle_surface_unlock(emu: &mut Emulator, _: &HleEntry) -> HleResult {
         surface.height,
         surface.bpp
     );
+    let dirty_rect = emu
+        .hle
+        .take_surface_lock(surf)
+        .flatten()
+        .unwrap_or_else(|| surface.full_rect());
+    mark_surface_dirty_rect(emu, surface, dirty_rect);
     present_surface_if_primary(emu, surface).hle();
     ret(emu, 0);
     HleResult::Retn(8)
@@ -333,7 +355,12 @@ fn hle_surface_blt_fast(emu: &mut Emulator, _: &HleEntry) -> HleResult {
         let dst = read_surface_info(emu, dst_surf).hle();
         let src = read_surface_info(emu, src_surf).hle();
         let src_rect = if src_rect_ptr != 0 {
-            read_rect(&emu.memory, src_rect_ptr).hle()
+            let rect = read_rect(&emu.memory, src_rect_ptr).hle();
+            if rect.is_empty() {
+                src.full_rect()
+            } else {
+                rect
+            }
         } else {
             src.full_rect()
         };
@@ -369,6 +396,10 @@ fn hle_surface_add_attached(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let surf = arg(emu, 0);
     let attached = arg(emu, 1);
     emu.memory.write_u32(surf + 28, attached).hle();
+    let owner = directdraw_surface_owner(emu, surf);
+    if owner != 0 {
+        set_directdraw_surface_owner(emu, attached, owner);
+    }
     ret(emu, 0);
     HleResult::Retn(8)
 }
@@ -388,6 +419,10 @@ fn hle_surface_get_attached(emu: &mut Emulator, _: &HleEntry) -> HleResult {
                 0
             };
             let new_surf = create_attached_surface(emu, surf, requested_caps).hle();
+            let owner = directdraw_surface_owner(emu, surf);
+            if owner != 0 {
+                set_directdraw_surface_owner(emu, new_surf, owner);
+            }
             emu.memory.write_u32(surf + 28, new_surf).hle();
             emu.memory.write_u32(out, new_surf).hle();
             trace_ddraw!(
@@ -448,6 +483,9 @@ fn hle_surface_get_palette(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 fn hle_surface_set_palette(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let surf = arg(emu, 0);
     let pal = arg(emu, 1);
+    if let Ok(surface) = read_surface_info(emu, surf) {
+        emu.hle.set_guest_surface_palette(surface, pal);
+    }
     emu.memory.write_u32(surf + 32, pal).hle();
     trace_ddraw!("ddraw DDS::SetPalette surf={surf:08x} pal={pal:08x}");
     ret(emu, 0);
@@ -469,6 +507,20 @@ fn hle_surface_set_color_key(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     }
     ret(emu, 0);
     HleResult::Retn(12)
+}
+
+// HRESULT IDirectDrawSurface::SetClipper(this, IDirectDrawClipper *clipper)
+// Attach clipper-owned HWND metadata to the surface for frontend routing.
+fn hle_surface_set_clipper(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let surf = arg(emu, 0);
+    let clip = arg(emu, 1);
+    let hwnd = emu.hle.ddraw_clipper_hwnd(clip);
+    if hwnd != 0 {
+        set_directdraw_surface_owner(emu, surf, hwnd);
+    }
+    trace_ddraw!("ddraw DDS::SetClipper surf={surf:08x} clip={clip:08x} hwnd={hwnd:08x}");
+    ret(emu, 0);
+    HleResult::Retn(8)
 }
 
 // HRESULT IDirectDrawSurface::GetPixelFormat(this, DDPIXELFORMAT *out)
@@ -513,6 +565,7 @@ fn hle_palette_set_entries(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     if src != 0 && entries != 0 {
         let data = emu.memory.read_bytes(src, (count * 4) as usize).hle();
         emu.memory.write_bytes(entries + start * 4, &data).hle();
+        emu.hle.mark_guest_surfaces_using_palette_dirty(pal);
         trace_ddraw!(
             "ddraw DDP::SetEntries pal={pal:08x} start={start} count={count} src={src:08x} {}",
             palette_sample(emu, entries)
@@ -528,12 +581,31 @@ fn hle_clipper_set_hwnd(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let clip = arg(emu, 0);
     let hwnd = arg(emu, 2);
     emu.memory.write_u32(clip + 8, hwnd).hle();
-    if emu.hle.mark_window_ddraw_owned(hwnd) {
+    let owner = emu.hle.set_ddraw_clipper_hwnd(clip, hwnd);
+    if owner != 0 {
         emu.hle.mark_hle_windows_dirty();
-        remove_pending_paint_message(emu, if hwnd == 0 { 0x0002_0001 } else { hwnd });
+        remove_pending_paint_message(emu, owner);
     }
     ret(emu, 0);
     HleResult::Retn(12)
+}
+
+// HRESULT IDirectDrawClipper::GetHWnd(this, HWND *out)
+// Return the HWND recorded through SetHWnd or inherited from DirectDraw.
+fn hle_clipper_get_hwnd(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let clip = arg(emu, 0);
+    let out = arg(emu, 1);
+    let hwnd = emu.hle.ddraw_clipper_hwnd(clip);
+    let hwnd = if hwnd != 0 {
+        hwnd
+    } else {
+        emu.memory.read_u32(clip + 8).unwrap_or(0)
+    };
+    if out != 0 {
+        emu.memory.write_u32(out, hwnd).hle();
+    }
+    ret(emu, 0);
+    HleResult::Retn(8)
 }
 
 // HBITMAP CreateDIBSection(HDC hdc, BITMAPINFO *info, UINT usage, void **bits, HANDLE section, DWORD offset)
@@ -737,6 +809,172 @@ fn create_attached_surface(emu: &mut Emulator, parent: u32, requested_caps: u32)
     create_surface_with_format(emu, parent.width, parent.height, parent.bpp, caps)
 }
 
+fn directdraw_surface_owner(emu: &Emulator, surf: u32) -> u32 {
+    emu.hle
+        .guest_surfaces
+        .get(&surf)
+        .map(|surface| match surface.role {
+            SurfaceRole::DirectDrawPrimary { hwnd } => hwnd,
+            SurfaceRole::DirectDrawBackBuffer { owner } => owner,
+            _ => 0,
+        })
+        .unwrap_or(0)
+}
+
+fn set_directdraw_surface_owner(emu: &mut Emulator, surf: u32, hwnd: u32) {
+    let hwnd = emu.hle.normalize_ddraw_hwnd(hwnd);
+    if hwnd == 0 {
+        return;
+    }
+    let Ok(surface) = read_surface_info(emu, surf) else {
+        return;
+    };
+    if (surface.caps & DDSCAPS_PRIMARYSURFACE) != 0 {
+        attach_directdraw_primary_to_window(emu, surface, hwnd);
+    } else if (surface.caps & DDSCAPS_BACKBUFFER) != 0 {
+        emu.hle
+            .set_guest_surface_role(surf, SurfaceRole::DirectDrawBackBuffer { owner: hwnd });
+    }
+}
+
+fn attach_directdraw_primary_to_window(emu: &mut Emulator, surface: SurfaceInfo, hwnd: u32) {
+    let old = emu
+        .hle
+        .window(hwnd)
+        .map(|window| window.client_surface)
+        .unwrap_or(0);
+    if old != 0 && old != surface.obj {
+        let old_is_window_client = emu
+            .hle
+            .guest_surfaces
+            .get(&old)
+            .is_some_and(|surface| matches!(surface.role, SurfaceRole::WindowClient { .. }));
+        if old_is_window_client {
+            if let Some(window) = emu.hle.window_mut(hwnd) {
+                window.client_surface = 0;
+            }
+            free_surface_allocations(emu, old).hle();
+        }
+    }
+
+    if let Some(window) = emu.hle.window_mut(hwnd) {
+        window.ddraw_owned = true;
+        window.client_surface = surface.obj;
+    }
+    emu.hle
+        .set_guest_surface_role(surface.obj, SurfaceRole::DirectDrawPrimary { hwnd });
+    emu.hle.mark_guest_surface_full_dirty(surface);
+    resize_directdraw_window_client_to_surface(emu, hwnd, surface.width, surface.height);
+    emu.hle.mark_hle_windows_dirty();
+}
+
+fn resize_directdraw_window_client_to_surface(
+    emu: &mut Emulator,
+    hwnd: u32,
+    width: u32,
+    height: u32,
+) {
+    let Some(window) = emu.hle.window(hwnd) else {
+        return;
+    };
+    let (client_left, client_top, client_right, client_bottom) = window_client_area(emu, hwnd);
+    let client_width = client_right.saturating_sub(client_left).max(0) as u32;
+    let client_height = client_bottom.saturating_sub(client_top).max(0) as u32;
+    if client_width == width && client_height == height {
+        return;
+    }
+
+    let has_frame = window_has_hle_frame(window);
+    let menu_h = emu.hle.menu_bar_height_for_window(window);
+    let left = window.rect.left;
+    let top = window.rect.top;
+    let right = if has_frame {
+        left.saturating_add(DIALOG_BORDER)
+            .saturating_add(width.min(i32::MAX as u32) as i32)
+            .saturating_add(DIALOG_BORDER)
+    } else {
+        left.saturating_add(width.min(i32::MAX as u32) as i32)
+    };
+    let bottom = if has_frame {
+        top.saturating_add(DIALOG_TITLE_HEIGHT)
+            .saturating_add(menu_h)
+            .saturating_add(height.min(i32::MAX as u32) as i32)
+            .saturating_add(DIALOG_BORDER)
+    } else {
+        top.saturating_add(menu_h)
+            .saturating_add(height.min(i32::MAX as u32) as i32)
+    };
+
+    if let Some(window) = emu.hle.window_mut(hwnd) {
+        window.rect.right = right;
+        window.rect.bottom = bottom;
+    }
+    emu.hle.mark_hle_windows_dirty();
+}
+
+fn set_ddraw_display_mode(
+    emu: &mut Emulator,
+    ddraw: u32,
+    width: u32,
+    height: u32,
+    bpp: u32,
+) -> Result<()> {
+    trace_ddraw!("ddraw SetDisplayMode this={ddraw:08x} {width}x{height}x{bpp}");
+    emu.hle.ddraw_width = width;
+    emu.hle.ddraw_height = height;
+    emu.hle.ddraw_bpp = bpp;
+    if ddraw != 0 {
+        emu.memory.write_u32(ddraw + 8, width)?;
+        emu.memory.write_u32(ddraw + 12, height)?;
+        emu.memory.write_u32(ddraw + 16, bpp)?;
+    }
+    let owner = emu.hle.ddraw_object_owner(ddraw);
+    if owner != 0 {
+        if let Some(primary) = emu.hle.directdraw_primary_for_owner(owner) {
+            let surface = resize_surface_storage(emu, primary, width, height, bpp)?;
+            attach_directdraw_primary_to_window(emu, surface, owner);
+        }
+    }
+    Ok(())
+}
+
+fn resize_surface_storage(
+    emu: &mut Emulator,
+    surf: u32,
+    width: u32,
+    height: u32,
+    bpp: u32,
+) -> Result<SurfaceInfo> {
+    let old = read_surface_info(emu, surf)?;
+    if old.width == width && old.height == height && old.bpp == bpp {
+        return Ok(old);
+    }
+
+    let pitch = width * surface_bytes_per_pixel(bpp);
+    let buf_size = pitch.max(1) * height.max(1);
+    let old_buffer = old.buffer;
+    if old_buffer != 0 {
+        let _ = emu.hle.free_alloc(&mut emu.memory, old_buffer)?;
+    }
+    let buffer = emu.hle.alloc_with_guards(
+        &mut emu.memory,
+        buf_size,
+        PagePerm::READ | PagePerm::WRITE,
+        PAGE_SIZE,
+        SURFACE_GUARD_SIZE,
+    )?;
+
+    emu.memory.write_u32(surf + 8, width)?;
+    emu.memory.write_u32(surf + 12, height)?;
+    emu.memory.write_u32(surf + 16, bpp)?;
+    emu.memory.write_u32(surf + 20, pitch)?;
+    emu.memory.write_u32(surf + 36, buffer)?;
+
+    let surface = read_surface_info(emu, surf)?;
+    emu.hle.mark_guest_surface_full_dirty(surface);
+    Ok(surface)
+}
+
 fn create_surface_with_format(
     emu: &mut Emulator,
     width: u32,
@@ -805,6 +1043,9 @@ fn create_surface_with_format_and_guards(
     trace_ddraw!(
         "ddraw CreateSurface -> surf={obj:08x} buffer={buffer:08x} size={buf_size:x} guard_before={guard_before:x} guard_after={guard_after:x}"
     );
+    let surface = read_surface_info(emu, obj)?;
+    emu.hle
+        .register_guest_surface(surface, surface_role_for_caps(caps));
     Ok(obj)
 }
 
@@ -935,73 +1176,41 @@ fn present_surface_if_primary(emu: &mut Emulator, surface: SurfaceInfo) -> Resul
         surface.bpp,
         surface.pitch
     );
-    let is_gdi_screen_surface =
-        emu.hle.gdi_screen_surface != 0 && surface.obj == emu.hle.gdi_screen_surface;
-    let len = surface.pitch.checked_mul(surface.height).ok_or_else(|| {
-        Error::Hle(format!(
-            "surface present overflow surf={:08x} pitch={} height={}",
-            surface.obj, surface.pitch, surface.height
-        ))
-    })?;
-    if surface.bpp == 8 {
-        present_indexed8_surface(emu, surface, is_gdi_screen_surface)?;
-    } else {
-        if is_gdi_screen_surface {
-            redraw_hle_windows_on_surface_if_dirty(emu, surface, surface.obj);
+    let owner = directdraw_surface_owner(emu, surface.obj);
+    if owner != 0 {
+        let linked = emu
+            .hle
+            .window(owner)
+            .is_some_and(|window| window.client_surface == surface.obj);
+        if !linked {
+            attach_directdraw_primary_to_window(emu, surface, owner);
         }
-        let bytes = emu.memory.read_bytes(surface.buffer, len as usize)?;
-        emu.backend.present_bgra(
-            &bytes,
-            surface.width,
-            surface.height,
-            surface.pitch,
-            surface.bpp,
-        )?;
-        if is_gdi_screen_surface && draw_menu_overlays_on_framebuffer(emu) {
-            emu.backend.present()?;
-        }
+        emu.note_present();
+        return Ok(());
     }
-    if is_gdi_screen_surface {
-        emu.hle.clear_gdi_present_pending();
-    }
-    emu.note_present();
-    Ok(())
+    Err(Error::Hle(format!(
+        "DirectDraw primary present without owner HWND surf={:08x}",
+        surface.obj
+    )))
 }
 
-fn mark_gdi_screen_surface_dirty(emu: &mut Emulator, surface: SurfaceInfo) -> bool {
-    if emu.hle.gdi_screen_surface != 0
-        && surface.obj == emu.hle.gdi_screen_surface
-        && (surface.caps & DDSCAPS_PRIMARYSURFACE) != 0
-    {
-        emu.hle.mark_gdi_present_pending();
-        true
-    } else {
-        false
-    }
+fn mark_surface_dirty_rect(emu: &mut Emulator, surface: SurfaceInfo, rect: RectI) {
+    emu.hle.mark_guest_surface_dirty(surface, rect);
+}
+
+fn mark_surface_dirty_full(emu: &mut Emulator, surface: SurfaceInfo) {
+    emu.hle.mark_guest_surface_full_dirty(surface);
 }
 
 fn finish_primary_gdi_update(emu: &mut Emulator, surface: SurfaceInfo) -> Result<()> {
-    if mark_gdi_screen_surface_dirty(emu, surface) {
-        Ok(())
-    } else {
-        present_surface_if_primary(emu, surface)
-    }
+    present_surface_if_primary(emu, surface)
 }
 
 pub fn flush_gdi_present_if_pending(emu: &mut Emulator) -> Result<bool> {
-    // Pure GDI games often repaint a logical update through many tiny BitBlt
-    // calls. Presenting each one leaks half-painted states; flush when USER
-    // yields/waits, with run_one_frame timeout as the busy-loop fallback.
-    if !emu.hle.take_gdi_present_pending() {
-        return Ok(false);
-    }
-    let surf = emu.hle.gdi_screen_surface;
-    if surf == 0 {
-        return Ok(false);
-    }
-    let surface = read_surface_info(emu, surf)?;
-    present_surface_if_primary(emu, surface)?;
-    Ok(true)
+    // Snapshot frontends present per-window client surfaces.
+    // GDI ReleaseDC/EndPaint advances the frame boundary directly.
+    let _ = emu;
+    Ok(false)
 }
 
 fn read_palette_rgba(emu: &Emulator, palette_obj: u32) -> [[u8; 4]; 256] {
@@ -1041,41 +1250,6 @@ fn palette_sample(emu: &Emulator, entries: u32) -> String {
         }
     }
     out
-}
-
-fn present_indexed8_surface(
-    emu: &mut Emulator,
-    surface: SurfaceInfo,
-    allow_hle_overlay: bool,
-) -> Result<()> {
-    let palette = read_palette_rgba(emu, surface.palette);
-    trace_ddraw!(
-        "ddraw present indexed8 surf={:08x} pal={:08x} {}",
-        surface.obj,
-        surface.palette,
-        if surface.palette == 0 {
-            "fallback_palette".to_string()
-        } else {
-            let entries = emu.memory.read_u32(surface.palette + 16).unwrap_or(0);
-            palette_sample(emu, entries)
-        }
-    );
-    let copy_w = emu.backend.width().min(surface.width) as usize;
-    let copy_h = emu.backend.height().min(surface.height) as usize;
-    for y in 0..copy_h {
-        let src = surface.buffer + y as u32 * surface.pitch;
-        let row = emu.memory.read_bytes(src, copy_w)?;
-        let stride = emu.backend.width() as usize * 4;
-        let dst = &mut emu.backend.framebuffer_mut()[y * stride..y * stride + copy_w * 4];
-        for (x, index) in row.iter().enumerate() {
-            dst[x * 4..x * 4 + 4].copy_from_slice(&palette[*index as usize]);
-        }
-    }
-    if allow_hle_overlay {
-        draw_menu_overlays_on_framebuffer(emu);
-    }
-    emu.backend.present()?;
-    Ok(())
 }
 
 fn pixel_in_color_key(row: &[u8], off: usize, bytes_per_pixel: usize, low: u32, high: u32) -> bool {
@@ -1176,6 +1350,16 @@ fn copy_surface_rect(
             emu.memory.write_bytes(dst_addr, &src_row)?;
         }
     }
+    mark_surface_dirty_rect(
+        emu,
+        dst,
+        RectI {
+            left: dst_x,
+            top: dst_y,
+            right: dst_x.saturating_add(width),
+            bottom: dst_y.saturating_add(height),
+        },
+    );
     Ok(())
 }
 
@@ -1208,6 +1392,7 @@ fn fill_surface_rect(
             .wrapping_add(rect.left as u32 * bpp as u32);
         emu.memory.write_bytes(addr, &row)?;
     }
+    mark_surface_dirty_rect(emu, surface, rect);
     Ok(())
 }
 
@@ -1361,6 +1546,7 @@ fn free_surface_allocations(emu: &mut Emulator, surf: u32) -> Result<()> {
     if surf == 0 {
         return Ok(());
     }
+    emu.hle.unregister_guest_surface(surf);
     let buffer = emu.memory.read_u32(surf + 36).unwrap_or(0);
     if buffer != 0 {
         let _ = emu.hle.free_alloc(&mut emu.memory, buffer)?;
@@ -1386,6 +1572,7 @@ fn tile_surface_rect(emu: &mut Emulator, dst: SurfaceInfo, src: SurfaceInfo, mut
             }
         }
     }
+    mark_surface_dirty_rect(emu, dst, rect);
 }
 
 fn read_surface_pixel_colorref(
@@ -1561,6 +1748,7 @@ fn create_surface_from_dib_bits(
             emu.memory.write_u16(dst_addr, color).ok()?;
         }
     }
+    mark_surface_dirty_full(emu, dst);
     Some(surface)
 }
 
@@ -1628,6 +1816,7 @@ fn create_surface_from_rle8_dib(
         }
     }
 
+    mark_surface_dirty_full(emu, dst);
     Some(surface)
 }
 
@@ -1712,6 +1901,7 @@ fn create_surface_from_rle4_dib(
         }
     }
 
+    mark_surface_dirty_full(emu, dst);
     Some(surface)
 }
 

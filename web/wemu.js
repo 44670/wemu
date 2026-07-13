@@ -2,24 +2,30 @@ import * as zip from "./zip.min.js";
 
 const WASM_URL = new URL("./wemu.wasm", import.meta.url);
 const SCHEDULER_FPS = 30;
-const SCHEDULER_FRAME_INTERVAL_MS = 1000 / SCHEDULER_FPS;
-const SCHEDULER_MICROSECONDS_PER_FRAME = Math.round(1_000_000 / SCHEDULER_FPS);
+const SCHEDULER_MICROSECONDS_PER_TICK = Math.round(1_000_000 / SCHEDULER_FPS);
+const RUN_TIMER_MS = 33;
+const RUN_CALLBACK_BUDGET_MS = 500;
 const IN_MEMORY_ZIP_LIMIT = 64 * 1024 * 1024;
 const LOG_PREFIX = "[wemu]";
-const SLOW_FRAME_LOG_MS = 100;
+const SLOW_RUN_LOG_MS = 100;
 const ERR_DISP_FEATURE = "err_disp";
 const ERR_DISP_SCHEMA_VERSION = 1;
 const ERR_DISP_MAX_REPORT_BYTES = 128 * 1024;
+const RUN_TIMEOUT = 0;
+const RUN_WAITING = 1;
+const RUN_ASYNC_IO = 2;
+const RUN_STOP_BASE = 10;
+const STOP_EXIT_PROCESS = 10;
 
 const STOP_NAMES = new Map([
   [0, "Running"],
-  [1, "ExitProcess"],
-  [2, "MaxInstructions"],
-  [3, "Breakpoint"],
-  [4, "HleBooted"],
-  [5, "CpuHalted"],
-  [6, "FrontendQuit"],
-  [7, "Waiting"],
+  [10, "ExitProcess"],
+  [11, "MaxInstructions"],
+  [12, "Breakpoint"],
+  [13, "HleBooted"],
+  [14, "CpuHalted"],
+  [15, "FrontendQuit"],
+  [16, "Waiting"],
 ]);
 const REG_EAX = 0;
 const REG_ECX = 1;
@@ -33,15 +39,19 @@ const VFS_READ = 1;
 const VFS_WRITE = 2;
 const ERROR_FILE_NOT_FOUND = 2;
 const ERROR_ACCESS_DENIED = 5;
-const FRAME_INPUT_RECORD_BYTES = 16;
-const FRAME_EVENT_MOUSE_MOVE = 2;
-const FRAME_EVENT_MOUSE_DOWN = 3;
-const FRAME_EVENT_MOUSE_UP = 4;
-const FRAME_EVENT_MOUSE_RIGHT_DOWN = 5;
-const FRAME_EVENT_MOUSE_RIGHT_UP = 6;
-const FRAME_EVENT_KEY_DOWN = 7;
-const FRAME_EVENT_KEY_UP = 8;
-const FRAME_EVENT_TEXT_CHAR = 9;
+const RUN_INPUT_RECORD_BYTES = 16;
+const RUN_EVENT_KEY_DOWN = 7;
+const RUN_EVENT_KEY_UP = 8;
+const RUN_EVENT_TEXT_CHAR = 9;
+const RUN_EVENT_MOUSE_MOVE_HWND = 10;
+const RUN_EVENT_MOUSE_DOWN_HWND = 11;
+const RUN_EVENT_MOUSE_UP_HWND = 12;
+const RUN_EVENT_MOUSE_RIGHT_DOWN_HWND = 13;
+const RUN_EVENT_MOUSE_RIGHT_UP_HWND = 14;
+const WS_THICKFRAME = 0x0004_0000;
+const WS_DLGFRAME = 0x0040_0000;
+const WS_BORDER = 0x0080_0000;
+const WS_CAPTION = WS_BORDER | WS_DLGFRAME;
 const KEY_NAME_TO_VK = new Map([
   ["Backspace", 0x08],
   ["Tab", 0x09],
@@ -381,7 +391,7 @@ class Wemu {
     const timingRc = api.wemu_set_frontend_timing(
       handle,
       SCHEDULER_FPS,
-      SCHEDULER_MICROSECONDS_PER_FRAME,
+      SCHEDULER_MICROSECONDS_PER_TICK,
     );
     if (timingRc < 0) {
       throw new Error("wemu_set_frontend_timing failed");
@@ -394,7 +404,7 @@ class Wemu {
     this.api = api;
     this.handle = handle;
     this.vfs = null;
-    this.frameInput = [];
+    this.runInput = [];
   }
 
   destroy() {
@@ -483,23 +493,24 @@ class Wemu {
     });
   }
 
-  runFor(insns) {
-    return this.check(this.api.wemu_run_for(this.handle, insns), "run");
+  emuRun() {
+    const started = performance.now();
+    const input = this.takeRunInputBytes();
+    const result = this.withBytes(input, (ptr, len) => (
+      this.check(this.api.wemu_run(this.handle, ptr, len), "emu_run")
+    ));
+    const ms = performance.now() - started;
+    if (ms >= SLOW_RUN_LOG_MS && performance.now() - lastSlowRunLogAt >= 1000) {
+      lastSlowRunLogAt = performance.now();
+      logWarn("slow emu_run", { ms: Math.round(ms), result });
+    }
+    return result;
   }
 
-  async runOneFrame() {
-    const started = performance.now();
-    const input = this.takeFrameInputBytes();
-    const stop = this.withBytes(input, (ptr, len) => (
-      this.check(this.api.wemu_run_one_frame(this.handle, ptr, len), "run frame")
-    ));
-    await this.serviceVfsRequest();
-    const ms = performance.now() - started;
-    if (ms >= SLOW_FRAME_LOG_MS && performance.now() - lastSlowFrameLogAt >= 1000) {
-      lastSlowFrameLogAt = performance.now();
-      logWarn("slow frame", { ms: Math.round(ms), stop });
-    }
-    return stop;
+  nextWakeMs() {
+    return this.api.wemu_next_wake_ms
+      ? this.api.wemu_next_wake_ms(this.handle) >>> 0
+      : 0xffff_ffff;
   }
 
   pendingVfsRequest() {
@@ -540,7 +551,7 @@ class Wemu {
   async serviceVfsRequest() {
     const request = this.pendingVfsRequest();
     if (!request) {
-      return;
+      return false;
     }
     if (request.kind === VFS_READ) {
       const data = this.vfs ? await this.vfs.read(request.path, request.offset, request.len) : null;
@@ -552,10 +563,10 @@ class Wemu {
           len: request.len,
         });
         this.completeVfsRequest(request.id, ERROR_FILE_NOT_FOUND, 0);
-        return;
+        return true;
       }
       this.completeVfsRequest(request.id, 0, data.length, data);
-      return;
+      return true;
     }
     if (request.kind === VFS_WRITE) {
       if (!this.vfs) {
@@ -566,67 +577,71 @@ class Wemu {
           len: request.data.length,
         });
         this.completeVfsRequest(request.id, ERROR_ACCESS_DENIED, 0);
-        return;
+        return true;
       }
       const written = await this.vfs.write(request.path, request.offset, request.data);
       this.completeVfsRequest(request.id, 0, written);
-      return;
+      return true;
     }
     logWarn("unknown vfs request", { id: request.id, kind: request.kind, path: request.path });
     this.completeVfsRequest(request.id, ERROR_ACCESS_DENIED, 0);
+    return true;
   }
 
-  mouseMove(x, y) {
-    this.queueFrameInput(FRAME_EVENT_MOUSE_MOVE, x, y);
+  mouseMoveHwnd(hwnd, x, y) {
+    this.queueRunInput(RUN_EVENT_MOUSE_MOVE_HWND, hwnd, x, y);
   }
 
-  mouseDown(x, y) {
-    this.queueFrameInput(FRAME_EVENT_MOUSE_DOWN, x, y);
+  mouseDownHwnd(hwnd, x, y) {
+    this.queueRunInput(RUN_EVENT_MOUSE_DOWN_HWND, hwnd, x, y);
   }
 
-  mouseUp(x, y) {
-    this.queueFrameInput(FRAME_EVENT_MOUSE_UP, x, y);
+  mouseUpHwnd(hwnd, x, y) {
+    this.queueRunInput(RUN_EVENT_MOUSE_UP_HWND, hwnd, x, y);
   }
 
-  mouseRightDown(x, y) {
-    this.queueFrameInput(FRAME_EVENT_MOUSE_RIGHT_DOWN, x, y);
+  mouseRightDownHwnd(hwnd, x, y) {
+    this.queueRunInput(RUN_EVENT_MOUSE_RIGHT_DOWN_HWND, hwnd, x, y);
   }
 
-  mouseRightUp(x, y) {
-    this.queueFrameInput(FRAME_EVENT_MOUSE_RIGHT_UP, x, y);
+  mouseRightUpHwnd(hwnd, x, y) {
+    this.queueRunInput(RUN_EVENT_MOUSE_RIGHT_UP_HWND, hwnd, x, y);
   }
 
   keyDown(vk) {
-    this.queueFrameInput(FRAME_EVENT_KEY_DOWN, vk);
+    this.queueRunInput(RUN_EVENT_KEY_DOWN, vk);
   }
 
   keyUp(vk) {
-    this.queueFrameInput(FRAME_EVENT_KEY_UP, vk);
+    this.queueRunInput(RUN_EVENT_KEY_UP, vk);
   }
 
   text(value) {
     for (const ch of value) {
-      this.queueFrameInput(FRAME_EVENT_TEXT_CHAR, ch.codePointAt(0));
+      this.queueRunInput(RUN_EVENT_TEXT_CHAR, ch.codePointAt(0));
     }
   }
 
-  queueFrameInput(kind, a = 0, b = 0, c = 0) {
-    if (kind === FRAME_EVENT_MOUSE_MOVE && this.frameInput.length >= 4) {
-      const index = this.frameInput.length - 4;
-      if (this.frameInput[index] === FRAME_EVENT_MOUSE_MOVE) {
-        this.frameInput[index + 1] = a >>> 0;
-        this.frameInput[index + 2] = b >>> 0;
-        this.frameInput[index + 3] = c >>> 0;
+  queueRunInput(kind, a = 0, b = 0, c = 0) {
+    if (kind === RUN_EVENT_MOUSE_MOVE_HWND && this.runInput.length >= 4) {
+      const index = this.runInput.length - 4;
+      if (
+        this.runInput[index] === kind &&
+        this.runInput[index + 1] === (a >>> 0)
+      ) {
+        this.runInput[index + 1] = a >>> 0;
+        this.runInput[index + 2] = b >>> 0;
+        this.runInput[index + 3] = c >>> 0;
         return;
       }
     }
-    this.frameInput.push(kind >>> 0, a >>> 0, b >>> 0, c >>> 0);
+    this.runInput.push(kind >>> 0, a >>> 0, b >>> 0, c >>> 0);
   }
 
-  takeFrameInputBytes() {
-    const words = this.frameInput;
-    this.frameInput = [];
-    const bytes = new Uint8Array((words.length / 4) * FRAME_INPUT_RECORD_BYTES);
+  takeRunInputBytes() {
+    const words = this.runInput;
+    this.runInput = [];
+    const bytes = new Uint8Array((words.length / 4) * RUN_INPUT_RECORD_BYTES);
     const view = new DataView(bytes.buffer);
     for (let i = 0; i < words.length; i++) {
       view.setUint32(i * 4, words[i] >>> 0, true);
@@ -634,13 +649,66 @@ class Wemu {
     return bytes;
   }
 
-  frame() {
-    const width = this.api.wemu_width(this.handle);
-    const height = this.api.wemu_height(this.handle);
-    const ptr = this.api.wemu_framebuffer_ptr(this.handle);
-    const len = this.api.wemu_framebuffer_len(this.handle);
-    const rgba = new Uint8ClampedArray(this.api.memory.buffer, ptr, len);
-    return { width, height, image: new ImageData(new Uint8ClampedArray(rgba), width, height) };
+  hasSnapshotRenderer() {
+    return Boolean(
+      this.api.wemu_snapshot_json_ptr &&
+      this.api.wemu_snapshot_json_len &&
+      this.api.wemu_surface_rgba_rect &&
+      this.api.wemu_surface_rgba_ptr &&
+      this.api.wemu_surface_rgba_len
+    );
+  }
+
+  snapshot() {
+    if (!this.hasSnapshotRenderer()) {
+      return null;
+    }
+    const ptr = this.api.wemu_snapshot_json_ptr(this.handle);
+    const len = this.api.wemu_snapshot_json_len(this.handle);
+    if (!ptr || !len) {
+      return null;
+    }
+    return JSON.parse(this.readString(ptr, len));
+  }
+
+  surfaceImage(surface, rect) {
+    const width = Math.max(0, (rect.right | 0) - (rect.left | 0));
+    const height = Math.max(0, (rect.bottom | 0) - (rect.top | 0));
+    if (!width || !height) {
+      return null;
+    }
+    this.check(
+      this.api.wemu_surface_rgba_rect(
+        this.handle,
+        surface >>> 0,
+        rect.left | 0,
+        rect.top | 0,
+        rect.right | 0,
+        rect.bottom | 0,
+      ),
+      "surface readback",
+    );
+    const ptr = this.api.wemu_surface_rgba_ptr(this.handle);
+    const len = this.api.wemu_surface_rgba_len(this.handle);
+    const expected = width * height * 4;
+    if (!ptr || len < expected) {
+      throw new Error(`surface readback returned ${len} bytes, expected ${expected}`);
+    }
+    const rgba = new Uint8ClampedArray(this.api.memory.buffer, ptr, expected);
+    return new ImageData(new Uint8ClampedArray(rgba), width, height);
+  }
+
+  ackSnapshot(snapshot) {
+    if (!this.api.wemu_ack_present || !snapshot) {
+      return;
+    }
+    const generation = BigInt(Math.trunc(snapshot.generation || 0));
+    const lo = Number(generation & 0xffff_ffffn) >>> 0;
+    const hi = Number((generation >> 32n) & 0xffff_ffffn) >>> 0;
+    const rc = this.api.wemu_ack_present(this.handle, lo, hi);
+    if (rc < 0) {
+      this.check(rc, "ack present");
+    }
   }
 
   pngBlob() {
@@ -764,7 +832,7 @@ const els = {
   eaxValue: document.getElementById("eaxValue"),
   espValue: document.getElementById("espValue"),
   guestOutput: document.getElementById("guestOutput"),
-  screen: document.getElementById("screen"),
+  desktop: document.getElementById("desktop"),
   exeDialog: document.getElementById("exeDialog"),
   exeChoices: document.getElementById("exeChoices"),
   exeCancel: document.getElementById("exeCancel"),
@@ -777,13 +845,13 @@ const els = {
   errDispClose: document.getElementById("errDispClose"),
 };
 
-const ctx = els.screen.getContext("2d", { alpha: false });
+const desktopWindows = new Map();
 let runtime = null;
 let running = false;
-let runFrame = 0;
-let runFrameBusy = false;
-let nextFrameAt = 0;
-let lastSlowFrameLogAt = 0;
+let runTimer = 0;
+let runBusy = false;
+let layoutRefreshRaf = 0;
+let lastSlowRunLogAt = 0;
 let wasmReady = false;
 let busy = true;
 let exeChoiceResolve = null;
@@ -791,30 +859,37 @@ let currentApp = null;
 let lastErrDispReport = null;
 const useTouchEvents = "ontouchstart" in window || typeof TouchEvent !== "undefined";
 const pointerButtons = new Map();
-
-function setCanvasModeSize(width, height) {
-  width = Math.max(1, width | 0);
-  height = Math.max(1, height | 0);
-  if (els.screen.width !== width || els.screen.height !== height) {
-    els.screen.width = width;
-    els.screen.height = height;
-  }
-  els.screen.style.setProperty("--screen-aspect", String(width / height));
-  els.screen.style.setProperty("--screen-ratio", `${width} / ${height}`);
-}
+const pointerCaptureHwnds = new Map();
 
 function scheduleRun() {
-  if (runFrame) {
+  if (runTimer) {
     return;
   }
-  runFrame = requestAnimationFrame(runChunk);
+  runTimer = window.setTimeout(runTimerCallback, RUN_TIMER_MS);
 }
 
 function stopRunLoop() {
-  if (runFrame) {
-    cancelAnimationFrame(runFrame);
-    runFrame = 0;
+  if (runTimer) {
+    window.clearTimeout(runTimer);
+    runTimer = 0;
   }
+}
+
+function scheduleLayoutRefresh() {
+  if (!runtime || layoutRefreshRaf) {
+    return;
+  }
+  layoutRefreshRaf = window.requestAnimationFrame(() => {
+    layoutRefreshRaf = 0;
+    if (runtime) {
+      renderFrame();
+    }
+  });
+}
+
+function scheduleSettledLayoutRefresh() {
+  scheduleLayoutRefresh();
+  window.setTimeout(scheduleLayoutRefresh, 250);
 }
 
 function setStatus(text, detail = "", error = false) {
@@ -861,24 +936,24 @@ function hex32(value) {
 
 function stopLabel(code, exitCode = 0) {
   const label = STOP_NAMES.get(code) ?? `Unknown(${code})`;
-  return code === 1 ? `${label}(${exitCode})` : label;
+  return code === STOP_EXIT_PROCESS ? `${label}(${exitCode})` : label;
 }
 
 function errDispStopKind(code) {
   switch (code) {
-    case 1:
+    case 10:
       return "process_exit";
-    case 2:
+    case 11:
       return "max_instructions";
-    case 3:
+    case 12:
       return "breakpoint";
-    case 4:
+    case 13:
       return "hle_booted";
-    case 5:
+    case 14:
       return "cpu_halted";
-    case 6:
+    case 15:
       return "frontend_quit";
-    case 7:
+    case 16:
       return "waiting";
     default:
       return "stopped";
@@ -1231,6 +1306,26 @@ function idbRequest(request) {
   });
 }
 
+function idbAllKeys(store) {
+  if (store.getAllKeys) {
+    return idbRequest(store.getAllKeys());
+  }
+  return new Promise((resolve, reject) => {
+    const keys = [];
+    const request = store.openCursor();
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) {
+        resolve(keys);
+        return;
+      }
+      keys.push(cursor.key);
+      cursor.continue();
+    };
+    request.onerror = () => reject(request.error || new Error("IndexedDB cursor failed"));
+  });
+}
+
 async function openVfsDb() {
   if (typeof indexedDB === "undefined") {
     return null;
@@ -1319,6 +1414,13 @@ class MemoryOverlayVfs {
     this.files.set(key, bytes);
     return data.length;
   }
+
+  async entries() {
+    return Array.from(this.files, ([path, bytes]) => ({
+      path,
+      size: bytes.length,
+    }));
+  }
 }
 
 class IndexedDbOverlayVfs {
@@ -1336,6 +1438,22 @@ class IndexedDbOverlayVfs {
   async put(key, bytes) {
     const tx = this.db.transaction("files", "readwrite");
     await idbRequest(tx.objectStore("files").put(bytes, key));
+  }
+
+  async entries() {
+    const tx = this.db.transaction("files", "readonly");
+    const keys = await idbAllKeys(tx.objectStore("files"));
+    const out = [];
+    for (const key of keys) {
+      if (typeof key !== "string") {
+        continue;
+      }
+      const bytes = await this.get(key);
+      if (bytes) {
+        out.push({ path: key, size: bytes.length });
+      }
+    }
+    return out;
   }
 
   async read(path, offset, len) {
@@ -1393,6 +1511,11 @@ class LayeredVfs {
       }
     }
     return this.base.size(path) ?? 0;
+  }
+
+  async overlayOnlyEntriesForRegistration() {
+    const entries = await this.overlay.entries?.() || [];
+    return entries.filter((entry) => this.base.size(entry.path) == null);
   }
 
   async read(path, offset, len) {
@@ -1516,6 +1639,13 @@ async function mountArchive(wemu, archive, exe) {
       }
     }
   }
+  const overlayEntries = await vfs.overlayOnlyEntriesForRegistration();
+  if (overlayEntries.length) {
+    logInfo("mount overlay files", { files: overlayEntries.length });
+  }
+  for (const entry of overlayEntries) {
+    wemu.addAsyncFile(entry.path, entry.size, true);
+  }
   const exeGuest = guestPath(exe.path);
   const exeBytes = await vfs.read(exeGuest, 0, await vfs.sizeForRegistration(exeGuest));
   if (!exeBytes) {
@@ -1586,7 +1716,6 @@ async function loadZipFile(file) {
     running = true;
     renderFrame();
     refreshStats();
-    nextFrameAt = 0;
     updateButtons();
     scheduleRun();
   } catch (err) {
@@ -1608,13 +1737,182 @@ async function loadZipFile(file) {
 
 function renderFrame() {
   if (!runtime) {
-    ctx.fillStyle = "#000";
-    ctx.fillRect(0, 0, els.screen.width, els.screen.height);
     return;
   }
-  const frame = runtime.frame();
-  setCanvasModeSize(frame.width, frame.height);
-  ctx.putImageData(frame.image, 0, 0);
+  if (!runtime.hasSnapshotRenderer()) {
+    throw new Error("wemu.wasm does not export the snapshot presentation ABI");
+  }
+  renderSnapshotFrame();
+}
+
+function renderSnapshotFrame() {
+  const snapshot = runtime.snapshot();
+  if (!snapshot) {
+    throw new Error("snapshot presentation returned no snapshot");
+  }
+  const surfaces = new Map((snapshot.surfaces || []).map((surface) => [surface.handle, surface]));
+  const windows = (snapshot.windows || [])
+    .filter((window) => !window.parent && window.visible && window.client_surface)
+    .sort((a, b) => a.z - b.z);
+  const layout = snapshotDisplayLayout(windows, surfaces);
+  document.body.classList.add("has-snapshot-renderer");
+
+  const live = new Set();
+  for (const window of windows) {
+    const surface = surfaces.get(window.client_surface);
+    if (!surface) {
+      continue;
+    }
+    live.add(window.hwnd);
+    const state = ensureDesktopWindow(window);
+    updateDesktopWindow(state, window, surface, layout);
+  }
+  for (const [hwnd, state] of desktopWindows) {
+    if (!live.has(hwnd)) {
+      state.element.remove();
+      desktopWindows.delete(hwnd);
+    }
+  }
+  runtime.ackSnapshot(snapshot);
+}
+
+function snapshotDisplayLayout(windows, surfaces) {
+  const hostWidth = Math.max(1, els.desktop?.clientWidth || window.innerWidth || 1);
+  const hostHeight = Math.max(1, els.desktop?.clientHeight || window.innerHeight || 1);
+  const display = snapshotDisplayRect(windows, surfaces);
+  const scale = Math.max(0.001, Math.min(hostWidth / display.width, hostHeight / display.height));
+  return {
+    originX: display.left,
+    originY: display.top,
+    offsetX: Math.floor((hostWidth - display.width * scale) / 2),
+    offsetY: Math.floor((hostHeight - display.height * scale) / 2),
+    scale,
+  };
+}
+
+function snapshotDisplayRect(windows, surfaces) {
+  const surfaceWindows = windows
+    .map((window) => ({ window, surface: surfaces.get(window.client_surface) }))
+    .filter(({ surface }) => surface && surface.width > 0 && surface.height > 0);
+  const ddraw = surfaceWindows
+    .filter(({ window }) => window.ddraw_owned)
+    .sort((a, b) => (b.surface.width * b.surface.height) - (a.surface.width * a.surface.height))[0];
+  if (ddraw) {
+    return {
+      left: ddraw.window.rect.left | 0,
+      top: ddraw.window.rect.top | 0,
+      width: Math.max(1, ddraw.surface.width | 0),
+      height: Math.max(1, ddraw.surface.height | 0),
+    };
+  }
+
+  let left = 0;
+  let top = 0;
+  let right = 640;
+  let bottom = 480;
+  if (windows.length) {
+    left = Math.min(...windows.map((window) => window.rect.left | 0));
+    top = Math.min(...windows.map((window) => window.rect.top | 0));
+    right = Math.max(...windows.map((window) => window.rect.right | 0));
+    bottom = Math.max(...windows.map((window) => window.rect.bottom | 0));
+  }
+  return {
+    left,
+    top,
+    width: Math.max(1, right - left),
+    height: Math.max(1, bottom - top),
+  };
+}
+
+function ensureDesktopWindow(window) {
+  let state = desktopWindows.get(window.hwnd);
+  if (state) {
+    return state;
+  }
+  const element = document.createElement("div");
+  element.className = "wemu-window";
+  element.dataset.hwnd = String(window.hwnd);
+
+  const titleBar = document.createElement("div");
+  titleBar.className = "title-bar";
+  const titleText = document.createElement("div");
+  titleText.className = "title-bar-text";
+  const titleControls = document.createElement("div");
+  titleControls.className = "title-bar-controls";
+  const closeButton = document.createElement("button");
+  closeButton.type = "button";
+  closeButton.tabIndex = -1;
+  closeButton.setAttribute("aria-label", "Close");
+  titleControls.append(closeButton);
+  titleBar.append(titleText, titleControls);
+
+  const body = document.createElement("div");
+  body.className = "window-body";
+  const canvas = document.createElement("canvas");
+  canvas.className = "window-client-canvas";
+  canvas.dataset.hwnd = String(window.hwnd);
+  const context = canvas.getContext("2d", { alpha: false });
+  body.append(canvas);
+  element.append(titleBar, body);
+  els.desktop.append(element);
+
+  state = {
+    hwnd: window.hwnd,
+    element,
+    titleText,
+    canvas,
+    context,
+    surface: 0,
+    width: 0,
+    height: 0,
+    initialized: false,
+    window,
+  };
+  desktopWindows.set(window.hwnd, state);
+  return state;
+}
+
+function windowHasDecoration(window) {
+  if (window.ddraw_owned) {
+    return false;
+  }
+  return Boolean((window.style >>> 0) & (WS_CAPTION | WS_THICKFRAME));
+}
+
+function updateDesktopWindow(state, window, surface, layout) {
+  state.window = window;
+  const decorated = windowHasDecoration(window);
+  state.element.classList.toggle("window", decorated);
+  state.element.classList.toggle("wemu-window-frameless", !decorated);
+  state.element.style.left = `${layout.offsetX + ((window.rect.left | 0) - layout.originX) * layout.scale}px`;
+  state.element.style.top = `${layout.offsetY + ((window.rect.top | 0) - layout.originY) * layout.scale}px`;
+  state.element.style.zIndex = String((window.z | 0) + 1);
+  state.titleText.textContent = window.title || window.class_name || `HWND ${window.hwnd.toString(16)}`;
+  if (state.surface !== surface.handle || state.width !== surface.width || state.height !== surface.height) {
+    state.surface = surface.handle;
+    state.width = surface.width;
+    state.height = surface.height;
+    state.canvas.width = Math.max(1, surface.width | 0);
+    state.canvas.height = Math.max(1, surface.height | 0);
+    state.canvas.dataset.surface = String(surface.handle);
+    state.initialized = false;
+  }
+  state.canvas.style.width = `${Math.max(1, state.width * layout.scale)}px`;
+  state.canvas.style.height = `${Math.max(1, state.height * layout.scale)}px`;
+
+  const topWindowDirty = Boolean(surface.dirty_rects && surface.dirty_rects.length);
+  if (!state.initialized || topWindowDirty) {
+    const image = runtime.surfaceImage(surface.handle, {
+      left: 0,
+      top: 0,
+      right: surface.width,
+      bottom: surface.height,
+    });
+    if (image) {
+      state.context.putImageData(image, 0, 0);
+    }
+  }
+  state.initialized = true;
 }
 
 function refreshStats() {
@@ -1670,51 +1968,58 @@ function refreshStats() {
   }
 }
 
-async function runChunk(now) {
-  runFrame = 0;
+async function runTimerCallback() {
+  runTimer = 0;
   if (!runtime || !running) {
     return;
   }
-  if (runFrameBusy) {
-    scheduleRun();
-    return;
-  }
-  if (nextFrameAt === 0) {
-    nextFrameAt = now;
-  }
-  if (now < nextFrameAt) {
+  if (runBusy) {
     scheduleRun();
     return;
   }
   const activeRuntime = runtime;
-  runFrameBusy = true;
+  const deadline = performance.now() + RUN_CALLBACK_BUDGET_MS;
+  runBusy = true;
   try {
-    const stop = await activeRuntime.runOneFrame();
-    if (runtime !== activeRuntime) {
-      return;
-    }
-    renderFrame();
-    refreshStats();
-    nextFrameAt += SCHEDULER_FRAME_INTERVAL_MS;
-    if (nextFrameAt <= now) {
-      nextFrameAt = now + SCHEDULER_FRAME_INTERVAL_MS;
-    }
-    if (stop !== 0) {
-      running = false;
+    while (runtime === activeRuntime && running && performance.now() < deadline) {
+      const result = activeRuntime.emuRun();
+      if (runtime !== activeRuntime) {
+        return;
+      }
+      if (result === RUN_ASYNC_IO) {
+        const serviced = await activeRuntime.serviceVfsRequest();
+        if (!serviced) {
+          throw new Error("emu_run returned async I/O without a pending VFS request");
+        }
+        continue;
+      }
+
       renderFrame();
       refreshStats();
-      const stats = runtime.stats();
-      const label = stopLabel(stop, stats.exitCode);
-      logInfo("run stop", {
-        stop: label,
-        insns: stats.insns,
-        eip: hex32(stats.eip),
-        esp: hex32(stats.esp),
-      });
-      errDispShow(errDispReport(errDispStopKind(stop), label, runtime));
-      setStatus(label);
-      updateButtons();
-      return;
+
+      if (result === RUN_WAITING || result === RUN_TIMEOUT) {
+        break;
+      }
+
+      if (isStopResult(result)) {
+        running = false;
+        renderFrame();
+        refreshStats();
+        const stats = runtime.stats();
+        const label = stopLabel(result, stats.exitCode);
+        logInfo("run stop", {
+          stop: label,
+          insns: stats.insns,
+          eip: hex32(stats.eip),
+          esp: hex32(stats.esp),
+        });
+        errDispShow(errDispReport(errDispStopKind(result), label, runtime));
+        setStatus(label);
+        updateButtons();
+        return;
+      }
+
+      throw new Error(`unknown emu_run result ${result}`);
     }
   } catch (err) {
     if (runtime !== activeRuntime) {
@@ -1726,11 +2031,15 @@ async function runChunk(now) {
     updateButtons();
     logError("runtime stopped", err);
   } finally {
-    runFrameBusy = false;
+    runBusy = false;
     if (runtime === activeRuntime && running) {
       scheduleRun();
     }
   }
+}
+
+function isStopResult(result) {
+  return result >= RUN_STOP_BASE;
 }
 
 function toggleRun() {
@@ -1742,38 +2051,78 @@ function toggleRun() {
   setStatus(running ? "Running" : "Paused");
   updateButtons();
   if (running) {
-    nextFrameAt = 0;
     scheduleRun();
   }
 }
 
-function canvasPointFromClient(clientX, clientY) {
-  const rect = els.screen.getBoundingClientRect();
-  const width = runtime ? runtime.api.wemu_width(runtime.handle) : els.screen.width;
-  const height = runtime ? runtime.api.wemu_height(runtime.handle) : els.screen.height;
-  const x = Math.floor(((clientX - rect.left) / rect.width) * width);
-  const y = Math.floor(((clientY - rect.top) / rect.height) * height);
+function desktopPointForState(state, clientX, clientY) {
+  if (!state) {
+    return null;
+  }
+  const rect = state.canvas.getBoundingClientRect();
+  if (state.width <= 0 || state.height <= 0 || rect.width <= 0 || rect.height <= 0) {
+    return null;
+  }
+  const x = Math.floor(((clientX - rect.left) / rect.width) * state.width);
+  const y = Math.floor(((clientY - rect.top) / rect.height) * state.height);
   return {
-    x: Math.max(0, Math.min(width - 1, x)),
-    y: Math.max(0, Math.min(height - 1, y)),
+    hwnd: state.hwnd,
+    x: Math.max(0, Math.min(state.width - 1, x)),
+    y: Math.max(0, Math.min(state.height - 1, y)),
   };
 }
 
-function canvasPoint(event) {
-  return canvasPointFromClient(event.clientX, event.clientY);
+function desktopPointFromClient(clientX, clientY, captureHwnd = 0) {
+  if (captureHwnd) {
+    const point = desktopPointForState(desktopWindows.get(captureHwnd), clientX, clientY);
+    if (point) {
+      return point;
+    }
+  }
+  const canvas = document.elementFromPoint(clientX, clientY)?.closest?.(".window-client-canvas");
+  const hwnd = Number(canvas?.dataset.hwnd || 0);
+  return desktopPointForState(desktopWindows.get(hwnd), clientX, clientY);
+}
+
+function desktopPoint(event, captureHwnd = 0) {
+  return desktopPointFromClient(event.clientX, event.clientY, captureHwnd);
+}
+
+function displayPointFromClient(clientX, clientY, captureHwnd = 0) {
+  return desktopPointFromClient(clientX, clientY, captureHwnd);
+}
+
+function runtimeMouseMove(point) {
+  runtime.mouseMoveHwnd(point.hwnd, point.x, point.y);
+}
+
+function runtimeMouseDown(point) {
+  runtime.mouseDownHwnd(point.hwnd, point.x, point.y);
+}
+
+function runtimeMouseUp(point) {
+  runtime.mouseUpHwnd(point.hwnd, point.x, point.y);
+}
+
+function runtimeMouseRightDown(point) {
+  runtime.mouseRightDownHwnd(point.hwnd, point.x, point.y);
+}
+
+function runtimeMouseRightUp(point) {
+  runtime.mouseRightUpHwnd(point.hwnd, point.x, point.y);
 }
 
 function capturePointer(event) {
-  if (els.screen.setPointerCapture && event.pointerId !== undefined) {
-    els.screen.setPointerCapture(event.pointerId);
+  if (els.desktop?.setPointerCapture && event.pointerId !== undefined) {
+    els.desktop.setPointerCapture(event.pointerId);
   }
 }
 
 function focusScreen() {
   try {
-    els.screen.focus({ preventScroll: true });
+    els.desktop.focus({ preventScroll: true });
   } catch {
-    els.screen.focus();
+    els.desktop.focus();
   }
 }
 
@@ -1834,70 +2183,79 @@ els.exeDialog.addEventListener("cancel", (event) => {
   event.preventDefault();
   finishExeChoice(null);
 });
-els.screen.addEventListener("contextmenu", (event) => event.preventDefault());
-els.screen.addEventListener("pointermove", (event) => {
+els.desktop?.addEventListener("contextmenu", (event) => event.preventDefault());
+els.desktop?.addEventListener("pointermove", (event) => {
   if (!runtime || event.isPrimary === false || pointerHandledByTouchEvents(event)) {
     return;
   }
-  const { x, y } = canvasPoint(event);
-  runtime.mouseMove(x, y);
+  const point = desktopPoint(event, pointerCaptureHwnds.get(event.pointerId) || 0);
+  if (point) {
+    runtimeMouseMove(point);
+  }
 });
-els.screen.addEventListener("pointerdown", (event) => {
+els.desktop?.addEventListener("pointerdown", (event) => {
   const button = pointerButton(event);
-  if (!runtime || !button) {
+  const point = desktopPoint(event);
+  if (!runtime || !button || !point) {
     return;
   }
   event.preventDefault();
   focusScreen();
   capturePointer(event);
   pointerButtons.set(event.pointerId, button);
-  const { x, y } = canvasPoint(event);
-  runtime.mouseMove(x, y);
+  pointerCaptureHwnds.set(event.pointerId, point.hwnd);
+  runtimeMouseMove(point);
   if (button === "right") {
-    runtime.mouseRightDown(x, y);
+    runtimeMouseRightDown(point);
   } else {
-    runtime.mouseDown(x, y);
+    runtimeMouseDown(point);
   }
 });
-els.screen.addEventListener("pointerup", (event) => {
+els.desktop?.addEventListener("pointerup", (event) => {
   const trackedButton = pointerButtons.get(event.pointerId);
   const button = pointerButton(event) || trackedButton;
+  const captureHwnd = pointerCaptureHwnds.get(event.pointerId) || 0;
   if (trackedButton) {
     pointerButtons.delete(event.pointerId);
   }
-  if (!runtime || !button) {
+  pointerCaptureHwnds.delete(event.pointerId);
+  const point = desktopPoint(event, captureHwnd);
+  if (!runtime || !button || !point) {
     return;
   }
   event.preventDefault();
-  const { x, y } = canvasPoint(event);
-  runtime.mouseMove(x, y);
+  runtimeMouseMove(point);
   if (button === "right") {
-    runtime.mouseRightUp(x, y);
+    runtimeMouseRightUp(point);
   } else {
-    runtime.mouseUp(x, y);
+    runtimeMouseUp(point);
   }
 });
-els.screen.addEventListener("pointercancel", (event) => {
+els.desktop?.addEventListener("pointercancel", (event) => {
   const button = pointerButtons.get(event.pointerId);
+  const captureHwnd = pointerCaptureHwnds.get(event.pointerId) || 0;
   pointerButtons.delete(event.pointerId);
-  if (!runtime || !button) {
+  pointerCaptureHwnds.delete(event.pointerId);
+  const point = desktopPoint(event, captureHwnd);
+  if (!runtime || !button || !point) {
     return;
   }
   event.preventDefault();
-  const { x, y } = canvasPoint(event);
-  runtime.mouseMove(x, y);
+  runtimeMouseMove(point);
   if (button === "right") {
-    runtime.mouseRightUp(x, y);
+    runtimeMouseRightUp(point);
   } else {
-    runtime.mouseUp(x, y);
+    runtimeMouseUp(point);
   }
 });
 
 if (useTouchEvents) {
   let activeTouchId = null;
   let activeTouchButton = null;
+  let activeTouchHwnd = 0;
   let rightTouchIds = [];
   const touchOptions = { passive: false };
+  const touchTargets = [els.desktop].filter(Boolean);
   const activeTouch = (event) => {
     if (activeTouchId === null) {
       return null;
@@ -1937,14 +2295,16 @@ if (useTouchEvents) {
     if (!first) {
       return null;
     }
-    return canvasPointFromClient(
+    return displayPointFromClient(
       (first.clientX + second.clientX) / 2,
       (first.clientY + second.clientY) / 2,
+      activeTouchHwnd,
     );
   };
   const clearTouch = () => {
     activeTouchId = null;
     activeTouchButton = null;
+    activeTouchHwnd = 0;
     rightTouchIds = [];
   };
   const startRightTouch = (event) => {
@@ -1953,21 +2313,22 @@ if (useTouchEvents) {
       return;
     }
     if (activeTouchButton === "left") {
-      runtime.mouseMove(point.x, point.y);
-      runtime.mouseUp(point.x, point.y);
+      runtimeMouseMove(point);
+      runtimeMouseUp(point);
     }
     if (activeTouchButton !== "right") {
-      runtime.mouseMove(point.x, point.y);
-      runtime.mouseRightDown(point.x, point.y);
+      runtimeMouseMove(point);
+      runtimeMouseRightDown(point);
     }
     activeTouchButton = "right";
+    activeTouchHwnd = point.hwnd || 0;
     activeTouchId = event.touches[0]?.identifier ?? null;
     rightTouchIds = [
       event.touches[0]?.identifier,
       event.touches[1]?.identifier,
     ].filter((id) => id !== undefined);
   };
-  els.screen.addEventListener("touchstart", (event) => {
+  const startTouch = (event) => {
     if (!runtime || event.changedTouches.length === 0) {
       return;
     }
@@ -1983,11 +2344,16 @@ if (useTouchEvents) {
     const touch = event.changedTouches[0];
     activeTouchId = touch.identifier;
     activeTouchButton = "left";
-    const { x, y } = canvasPointFromClient(touch.clientX, touch.clientY);
-    runtime.mouseMove(x, y);
-    runtime.mouseDown(x, y);
-  }, touchOptions);
-  els.screen.addEventListener("touchmove", (event) => {
+    const point = displayPointFromClient(touch.clientX, touch.clientY);
+    if (!point) {
+      clearTouch();
+      return;
+    }
+    activeTouchHwnd = point.hwnd || 0;
+    runtimeMouseMove(point);
+    runtimeMouseDown(point);
+  };
+  const moveTouch = (event) => {
     if (!runtime) {
       return;
     }
@@ -1995,7 +2361,7 @@ if (useTouchEvents) {
       event.preventDefault();
       const point = rightTouchPoint(event);
       if (point) {
-        runtime.mouseMove(point.x, point.y);
+        runtimeMouseMove(point);
       }
       return;
     }
@@ -2004,9 +2370,12 @@ if (useTouchEvents) {
       return;
     }
     event.preventDefault();
-    const { x, y } = canvasPointFromClient(touch.clientX, touch.clientY);
-    runtime.mouseMove(x, y);
-  }, touchOptions);
+    const point = displayPointFromClient(touch.clientX, touch.clientY, activeTouchHwnd);
+    if (!point) {
+      return;
+    }
+    runtimeMouseMove(point);
+  };
   const endTouch = (event) => {
     if (!runtime) {
       clearTouch();
@@ -2016,8 +2385,8 @@ if (useTouchEvents) {
       event.preventDefault();
       const point = rightTouchPoint(event);
       if (point) {
-        runtime.mouseMove(point.x, point.y);
-        runtime.mouseRightUp(point.x, point.y);
+        runtimeMouseMove(point);
+        runtimeMouseRightUp(point);
       }
       clearTouch();
       return;
@@ -2027,15 +2396,23 @@ if (useTouchEvents) {
       return;
     }
     event.preventDefault();
-    const { x, y } = canvasPointFromClient(touch.clientX, touch.clientY);
-    runtime.mouseMove(x, y);
-    runtime.mouseUp(x, y);
+    const point = displayPointFromClient(touch.clientX, touch.clientY, activeTouchHwnd);
+    if (!point) {
+      clearTouch();
+      return;
+    }
+    runtimeMouseMove(point);
+    runtimeMouseUp(point);
     clearTouch();
   };
-  els.screen.addEventListener("touchend", endTouch, touchOptions);
-  els.screen.addEventListener("touchcancel", endTouch, touchOptions);
+  for (const target of touchTargets) {
+    target.addEventListener("touchstart", startTouch, touchOptions);
+    target.addEventListener("touchmove", moveTouch, touchOptions);
+    target.addEventListener("touchend", endTouch, touchOptions);
+    target.addEventListener("touchcancel", endTouch, touchOptions);
+  }
 }
-els.screen.addEventListener("keydown", (event) => {
+els.desktop?.addEventListener("keydown", (event) => {
   if (!runtime) {
     return;
   }
@@ -2051,7 +2428,7 @@ els.screen.addEventListener("keydown", (event) => {
     runtime.text(event.key);
   }
 });
-els.screen.addEventListener("keyup", (event) => {
+els.desktop?.addEventListener("keyup", (event) => {
   if (!runtime) {
     return;
   }
@@ -2068,6 +2445,10 @@ window.addEventListener("beforeunload", () => {
     runtime.destroy();
   }
 });
+
+window.addEventListener("resize", scheduleLayoutRefresh);
+window.addEventListener("orientationchange", scheduleSettledLayoutRefresh);
+window.visualViewport?.addEventListener("resize", scheduleLayoutRefresh);
 
 
 renderFrame();

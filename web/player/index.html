@@ -13,6 +13,7 @@
     <link rel="manifest" href="/manifest.webmanifest">
     <link rel="icon" href="/icons/wemu-icon-192.png" type="image/png">
     <link rel="apple-touch-icon" href="/icons/wemu-icon-180.png">
+    <link rel="stylesheet" href="/98.css">
     <script>
       (() => {
         const ua = navigator.userAgent || "";
@@ -131,24 +132,49 @@
         background: #000;
       }
 
-      canvas {
-        --screen-aspect: 1.333333;
-        --screen-ratio: 4 / 3;
+      .desktop {
         display: none;
-        width: min(100vw, calc(100svh * var(--screen-aspect)));
-        height: min(100svh, calc(100vw / var(--screen-aspect)));
-        border: 0;
+        position: relative;
+        width: 100vw;
+        height: 100svh;
+        overflow: hidden;
+        background: #008080;
         outline: 0;
-        background: #000;
-        image-rendering: pixelated;
         touch-action: none;
         user-select: none;
         -webkit-user-select: none;
         -webkit-touch-callout: none;
       }
 
-      body.has-runtime canvas {
+      body.has-runtime.has-snapshot-renderer .desktop {
         display: block;
+      }
+
+      .wemu-window {
+        position: absolute;
+        overflow: hidden;
+      }
+
+      .wemu-window-frameless {
+        min-width: 0;
+        padding: 0;
+        background: transparent;
+        border: 0;
+        box-shadow: none;
+      }
+
+      .wemu-window-frameless .title-bar {
+        display: none;
+      }
+
+      .wemu-window-frameless .window-body {
+        margin: 0;
+      }
+
+      .window-client-canvas {
+        display: block;
+        background: #000;
+        image-rendering: pixelated;
       }
 
       progress {
@@ -476,7 +502,7 @@
           <button id="idleLoadButton" class="load-button" type="button" disabled>Choose Game ZIP</button>
         </div>
       </section>
-      <canvas id="screen" width="640" height="480" tabindex="0" aria-label="wemu display"></canvas>
+      <div id="desktop" class="desktop" tabindex="0" aria-label="wemu desktop"></div>
       <input id="zipFile" type="file" accept=".zip,application/zip,application/x-zip-compressed" hidden>
     </main>
 

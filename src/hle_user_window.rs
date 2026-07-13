@@ -432,7 +432,7 @@ fn hle_monitor_from_rect(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // BOOL GetMonitorInfoW(HMONITOR monitor, LPMONITORINFO info)
-// Fill monitor and work-area rectangles from the backend framebuffer.
+// Fill monitor and work-area rectangles from the logical display size.
 fn hle_get_monitor_info_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let info = arg(emu, 1);
     if info != 0 {
@@ -622,7 +622,7 @@ fn hle_map_window_points(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // int GetSystemMetrics(int index)
-// Return framebuffer dimensions and small border metrics.
+// Return logical display dimensions and small border metrics.
 fn hle_get_system_metrics(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let index = arg(emu, 0);
     let value = match index {
@@ -873,7 +873,7 @@ fn hle_flash_window(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // BOOL DrawMenuBar(HWND hwnd)
-// Report success; menu pixels are produced by the tracked window renderer.
+// Report success; snapshot frontends own menu pixels for now.
 fn hle_draw_menu_bar(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     render_hle_windows(emu);
     ret(emu, 1);
@@ -1010,11 +1010,11 @@ fn hle_kill_timer(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // HDC BeginPaint(HWND hwnd, PAINTSTRUCT *ps)
-// Validate the window update region and return a fake screen HDC.
+// Validate the update region and return a client-surface HDC.
 fn hle_begin_paint(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let hwnd = arg(emu, 0);
     let ps = arg(emu, 1);
-    let hdc = create_gdi_screen_dc(emu, hwnd);
+    let hdc = create_gdi_client_dc(emu, hwnd);
     if ps != 0 {
         let paint = take_window_invalid_rect(emu, hwnd).unwrap_or_else(|| {
             let client = window_client_rect(emu, hwnd);
@@ -1350,7 +1350,7 @@ fn hle_message_box_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // HDC GetDC(HWND hwnd)
-// Return a fake HDC tied to the SDL-presented GDI screen surface.
+// Return a fake HDC tied to the window client surface.
 fn hle_get_dc(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     get_dc_impl(emu);
     HleResult::Retn(4)
@@ -1364,7 +1364,7 @@ fn hle_get_desktop_window(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // HDC GetWindowDC(HWND hwnd)
-// Return a fake HDC tied to the SDL-presented GDI screen surface.
+// Map to the client surface for now; snapshot frontends own nonclient pixels.
 fn hle_get_window_dc(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     get_dc_impl(emu);
     HleResult::Retn(4)
@@ -1372,7 +1372,7 @@ fn hle_get_window_dc(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 
 fn get_dc_impl(emu: &mut Emulator) {
     let hwnd = arg(emu, 0);
-    let hdc = create_gdi_screen_dc(emu, hwnd);
+    let hdc = create_gdi_client_dc(emu, hwnd);
     let dc = gdi_dc_or_default(emu, hdc);
     trace_gdi!(
         "user GetDC hwnd={hwnd:08x} -> hdc={hdc:08x} surface={:08x} origin={},{}",
@@ -1475,6 +1475,7 @@ fn hle_destroy_window(emu: &mut Emulator, _: &HleEntry) -> HleResult {
         window.invalid_rect = None;
         window.erase_pending = false;
     }
+    free_window_client_surface(emu, hwnd);
     remove_pending_paint_message(emu, hwnd);
     render_hle_windows(emu);
     if proc != 0 {
@@ -1622,7 +1623,7 @@ fn hle_get_last_active_popup(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // BOOL IsIconic(HWND hwnd)
-// Report that tracked windows are never minimized in the fixed framebuffer.
+// Report that tracked windows are never minimized in the fixed logical display.
 fn hle_is_iconic(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     ret(emu, 0);
     HleResult::Retn(4)
@@ -1717,7 +1718,7 @@ fn hle_get_window_placement(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // BOOL SetWindowPlacement(HWND hwnd, const WINDOWPLACEMENT *placement)
-// Accept placement updates without resizing the fixed logical framebuffer.
+// Accept placement updates without resizing the fixed logical display.
 fn hle_set_window_placement(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     ret(emu, 1);
     HleResult::Retn(8)
@@ -1747,6 +1748,9 @@ fn hle_move_window(emu: &mut Emulator, _: &HleEntry) -> HleResult {
             bottom: origin.1.saturating_add(y).saturating_add(h),
         };
         resized = true;
+    }
+    if resized {
+        ensure_window_client_surface(emu, hwnd);
     }
     render_hle_windows(emu);
     let repaint = arg(emu, 5) != 0;
@@ -1874,6 +1878,9 @@ fn set_window_pos_impl(
             window.visible = false;
         }
     }
+    if resized {
+        ensure_window_client_surface(emu, hwnd);
+    }
     render_hle_windows(emu);
     if (flags & SWP_NOREDRAW) == 0 {
         remove_pending_paint_message(emu, hwnd);
@@ -1988,6 +1995,9 @@ fn hle_set_window_long_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
         })
         .unwrap_or(0);
     trace_gdi!("user SetWindowLong hwnd={hwnd:08x} index={index} value={value:08x} -> {old:08x}");
+    if matches!(index, GWL_STYLE | GWL_EXSTYLE | GWL_HWNDPARENT) {
+        ensure_window_client_surface(emu, hwnd);
+    }
     render_hle_windows(emu);
     if queue_initial_paint {
         invalidate_window_rect(emu, hwnd, 0, true);
@@ -2058,7 +2068,7 @@ fn hle_get_class_long_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // LONG ChangeDisplaySettingsA(DEVMODEA *mode, DWORD flags)
-// Accept mode changes; DirectDraw owns actual framebuffer mode selection.
+// Accept mode changes; DirectDraw owns actual client-surface mode selection.
 fn hle_change_display_settings_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     ret(emu, 0);
     HleResult::Retn(8)
@@ -2431,7 +2441,7 @@ fn dispatch_owner_draw_button_at(
     let hdc = if paint_hdc != 0 {
         paint_hdc
     } else {
-        create_gdi_screen_dc(emu, hwnd)
+        create_gdi_client_dc(emu, hwnd)
     };
     let draw_item = emu
         .hle
@@ -2899,9 +2909,10 @@ fn create_window_ex_common(emu: &mut Emulator, entry: &HleEntry, wide: bool) -> 
         invalid_rect: None,
         erase_pending: false,
         last_generated_paint_frame: 0,
+        client_surface: 0,
         ddraw_owned: false,
     });
-    ensure_gdi_screen_surface(emu);
+    ensure_window_client_surface(emu, hwnd);
     render_hle_windows(emu);
     queue_size_message(emu, hwnd, "CreateWindowEx");
     if (style & WS_VISIBLE) != 0 && proc != 0 {
@@ -3137,7 +3148,7 @@ fn draw_gdi_rect_colorref(emu: &mut Emulator, surface: SurfaceInfo, rect: RectI,
         rect.height(),
         None,
     );
-    mark_gdi_screen_surface_dirty(emu, surface);
+    mark_surface_dirty_rect(emu, surface, rect);
 }
 
 fn invert_gdi_rect(emu: &mut Emulator, surface: SurfaceInfo, rect: RectI) {
@@ -3158,7 +3169,16 @@ fn invert_gdi_rect(emu: &mut Emulator, surface: SurfaceInfo, rect: RectI) {
             }
         }
     }
-    mark_gdi_screen_surface_dirty(emu, surface);
+    mark_surface_dirty_rect(
+        emu,
+        surface,
+        RectI {
+            left,
+            top,
+            right,
+            bottom,
+        },
+    );
 }
 
 fn draw_gdi_rect_brush(emu: &mut Emulator, surface: SurfaceInfo, rect: RectI, brush: u32) {
@@ -3420,392 +3440,6 @@ fn dispatch_window_proc_message_chain_after_async(
 
 pub(crate) fn render_hle_windows(emu: &mut Emulator) {
     emu.hle.mark_hle_windows_dirty();
-    if !emu
-        .hle
-        .windows
-        .values()
-        .any(|window| window.parent == 0 && window.visible && !window.ddraw_owned)
-    {
-        return;
-    }
-    let surf = ensure_gdi_screen_surface(emu);
-    let surface = read_surface_info(emu, surf).hle();
-    present_surface_if_primary(emu, surface).hle();
-}
-
-fn redraw_hle_windows_on_surface_if_dirty(emu: &mut Emulator, surface: SurfaceInfo, surf: u32) {
-    if !emu.hle.take_hle_windows_dirty() {
-        return;
-    }
-    draw_hle_windows_on_surface(emu, surface, surf);
-    draw_menu_overlays_on_surface(emu, surface, surf);
-}
-
-fn draw_hle_windows_on_surface(emu: &mut Emulator, surface: SurfaceInfo, surf: u32) {
-    let mut windows = emu
-        .hle
-        .windows
-        .values()
-        .filter(|window| window.parent == 0 && window.visible && !window.ddraw_owned)
-        .cloned()
-        .collect::<Vec<_>>();
-    if windows.is_empty() {
-        return;
-    }
-    fill_desktop_around_windows(emu, surface, &windows);
-    windows.sort_by_key(|window| window.hwnd);
-    for window in windows {
-        draw_hle_window(emu, surface, surf, &window);
-    }
-}
-
-fn fill_desktop_around_windows(emu: &mut Emulator, surface: SurfaceInfo, windows: &[HleWindow]) {
-    let mut fill_rects = vec![surface.full_rect()];
-    for window in windows {
-        let keep = RectI {
-            left: window.rect.left,
-            top: window.rect.top,
-            right: window.rect.right,
-            bottom: window.rect.bottom,
-        };
-        let mut next = Vec::new();
-        for rect in fill_rects {
-            next.extend(subtract_rect(rect, keep));
-        }
-        fill_rects = next;
-    }
-    for rect in fill_rects {
-        fill_surface_rect(emu, surface, rect, 0x7bef).hle();
-    }
-}
-
-fn subtract_rect(rect: RectI, cut: RectI) -> Vec<RectI> {
-    let left = rect.left.max(cut.left);
-    let top = rect.top.max(cut.top);
-    let right = rect.right.min(cut.right);
-    let bottom = rect.bottom.min(cut.bottom);
-    if left >= right || top >= bottom {
-        return vec![rect];
-    }
-    let mut out = Vec::with_capacity(4);
-    push_nonempty_rect(
-        &mut out,
-        RectI {
-            left: rect.left,
-            top: rect.top,
-            right: rect.right,
-            bottom: top,
-        },
-    );
-    push_nonempty_rect(
-        &mut out,
-        RectI {
-            left: rect.left,
-            top: bottom,
-            right: rect.right,
-            bottom: rect.bottom,
-        },
-    );
-    push_nonempty_rect(
-        &mut out,
-        RectI {
-            left: rect.left,
-            top,
-            right: left,
-            bottom,
-        },
-    );
-    push_nonempty_rect(
-        &mut out,
-        RectI {
-            left: right,
-            top,
-            right: rect.right,
-            bottom,
-        },
-    );
-    out
-}
-
-fn push_nonempty_rect(out: &mut Vec<RectI>, rect: RectI) {
-    if rect.width() > 0 && rect.height() > 0 {
-        out.push(rect);
-    }
-}
-
-fn draw_hle_window(emu: &mut Emulator, surface: SurfaceInfo, surf: u32, window: &HleWindow) {
-    if window.ddraw_owned {
-        return;
-    }
-    let rect = RectI {
-        left: window.rect.left,
-        top: window.rect.top,
-        right: window.rect.right,
-        bottom: window.rect.bottom,
-    };
-    if window_has_hle_frame(window) {
-        let menu_h = emu.hle.menu_bar_height_for_window(window);
-        let client = RectI {
-            left: rect.left + DIALOG_BORDER,
-            top: rect.top + DIALOG_TITLE_HEIGHT + menu_h,
-            right: rect.right - DIALOG_BORDER,
-            bottom: rect.bottom - DIALOG_BORDER,
-        };
-        for frame_rect in subtract_rect(rect, client) {
-            fill_surface_rect(emu, surface, frame_rect, 0xc618).hle();
-        }
-        draw_rect_outline(emu, surface, rect, 0x0000, 2);
-        let title = RectI {
-            left: rect.left + 2,
-            top: rect.top + 2,
-            right: rect.right - 2,
-            bottom: (rect.top + DIALOG_TITLE_HEIGHT - 2).min(rect.bottom),
-        };
-        fill_surface_rect(emu, surface, title, 0x0010).hle();
-        draw_text_left(
-            emu,
-            surf,
-            &window.text,
-            title.left + 6,
-            title.top + 4,
-            title,
-            0x00ff_ffff,
-        );
-        if hle_compositor_owns_client_background(window) {
-            fill_hle_window_client_background(emu, surface, window, client);
-        }
-    }
-
-    draw_menu_bar_for_window(emu, surface, surf, window);
-    draw_hle_window_children(emu, surface, surf, window);
-}
-
-fn draw_hle_window_children(
-    emu: &mut Emulator,
-    surface: SurfaceInfo,
-    surf: u32,
-    window: &HleWindow,
-) {
-    let mut children = emu
-        .hle
-        .windows
-        .values()
-        .filter(|child| child.parent == window.hwnd && child.visible && !child.ddraw_owned)
-        .cloned()
-        .collect::<Vec<_>>();
-    children.sort_by_key(|child| (child.rect.top, child.rect.left, child.hwnd));
-    for child in children {
-        if window_has_hle_frame(&child) {
-            draw_hle_window(emu, surface, surf, &child);
-        } else {
-            draw_hle_control(emu, surface, surf, &child);
-            draw_hle_window_children(emu, surface, surf, &child);
-        }
-    }
-}
-
-fn fill_hle_window_client_background(
-    emu: &mut Emulator,
-    surface: SurfaceInfo,
-    window: &HleWindow,
-    client: RectI,
-) {
-    let mut fill_rects = vec![client];
-    let children = emu
-        .hle
-        .windows
-        .values()
-        .filter(|child| child.parent == window.hwnd && child.visible)
-        .map(|child| {
-            (
-                child.hwnd,
-                RectI {
-                    left: child.rect.left,
-                    top: child.rect.top,
-                    right: child.rect.right,
-                    bottom: child.rect.bottom,
-                },
-            )
-        })
-        .collect::<Vec<_>>();
-    for (_, keep) in children
-        .iter()
-        .copied()
-    {
-        let mut next = Vec::new();
-        for rect in fill_rects {
-            next.extend(subtract_rect(rect, keep));
-        }
-        fill_rects = next;
-    }
-    for rect in fill_rects {
-        if window.background_brush != 0 {
-            draw_gdi_rect_brush(emu, surface, rect, window.background_brush);
-        } else {
-            fill_surface_rect(emu, surface, rect, 0xc618).hle();
-        }
-    }
-}
-
-fn hle_compositor_owns_client_background(window: &HleWindow) -> bool {
-    // Wine erases client areas through WM_ERASEBKGND/BeginPaint and EndPaint only
-    // flushes window surfaces. Avoid repainting app-owned clients on every present.
-    window.class_name.eq_ignore_ascii_case("#32770")
-}
-
-fn fill_framebuffer_rect(emu: &mut Emulator, mut rect: RectI, color: [u8; 4]) {
-    let width = emu.backend.width() as i32;
-    let height = emu.backend.height() as i32;
-    rect.left = rect.left.max(0).min(width);
-    rect.top = rect.top.max(0).min(height);
-    rect.right = rect.right.max(0).min(width);
-    rect.bottom = rect.bottom.max(0).min(height);
-    if rect.width() <= 0 || rect.height() <= 0 {
-        return;
-    }
-
-    let stride = width as usize * 4;
-    let fb = emu.backend.framebuffer_mut();
-    for y in rect.top..rect.bottom {
-        let start = y as usize * stride + rect.left as usize * 4;
-        let end = y as usize * stride + rect.right as usize * 4;
-        for px in fb[start..end].chunks_mut(4) {
-            px.copy_from_slice(&color);
-        }
-    }
-}
-
-fn draw_framebuffer_rect_outline(
-    emu: &mut Emulator,
-    rect: RectI,
-    color: [u8; 4],
-    thickness: i32,
-) {
-    for i in 0..thickness.max(1) {
-        fill_framebuffer_rect(
-            emu,
-            RectI {
-                left: rect.left + i,
-                top: rect.top + i,
-                right: rect.right - i,
-                bottom: rect.top + i + 1,
-            },
-            color,
-        );
-        fill_framebuffer_rect(
-            emu,
-            RectI {
-                left: rect.left + i,
-                top: rect.top + i,
-                right: rect.left + i + 1,
-                bottom: rect.bottom - i,
-            },
-            color,
-        );
-        fill_framebuffer_rect(
-            emu,
-            RectI {
-                left: rect.left + i,
-                top: rect.bottom - i - 1,
-                right: rect.right - i,
-                bottom: rect.bottom - i,
-            },
-            color,
-        );
-        fill_framebuffer_rect(
-            emu,
-            RectI {
-                left: rect.right - i - 1,
-                top: rect.top + i,
-                right: rect.right - i,
-                bottom: rect.bottom - i,
-            },
-            color,
-        );
-    }
-}
-
-fn draw_framebuffer_glyph_rect(
-    emu: &mut Emulator,
-    color: [u8; 4],
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    clip: Option<(i32, i32, i32, i32)>,
-) {
-    let mut rect = RectI {
-        left: x,
-        top: y,
-        right: x.saturating_add(width.max(1)),
-        bottom: y.saturating_add(height.max(1)),
-    };
-    if let Some((clip_left, clip_top, clip_right, clip_bottom)) = clip {
-        rect.left = rect.left.max(clip_left);
-        rect.top = rect.top.max(clip_top);
-        rect.right = rect.right.min(clip_right);
-        rect.bottom = rect.bottom.min(clip_bottom);
-    }
-    fill_framebuffer_rect(emu, rect, color);
-}
-
-fn draw_rect_outline(
-    emu: &mut Emulator,
-    surface: SurfaceInfo,
-    rect: RectI,
-    color: u32,
-    thickness: i32,
-) {
-    for i in 0..thickness.max(1) {
-        fill_surface_rect(
-            emu,
-            surface,
-            RectI {
-                left: rect.left + i,
-                top: rect.top + i,
-                right: rect.right - i,
-                bottom: rect.top + i + 1,
-            },
-            color,
-        )
-        .hle();
-        fill_surface_rect(
-            emu,
-            surface,
-            RectI {
-                left: rect.left + i,
-                top: rect.top + i,
-                right: rect.left + i + 1,
-                bottom: rect.bottom - i,
-            },
-            color,
-        )
-        .hle();
-        fill_surface_rect(
-            emu,
-            surface,
-            RectI {
-                left: rect.left + i,
-                top: rect.bottom - i - 1,
-                right: rect.right - i,
-                bottom: rect.bottom - i,
-            },
-            color,
-        )
-        .hle();
-        fill_surface_rect(
-            emu,
-            surface,
-            RectI {
-                left: rect.right - i - 1,
-                top: rect.top + i,
-                right: rect.right - i,
-                bottom: rect.bottom - i,
-            },
-            color,
-        )
-        .hle();
-    }
 }
 
 fn window_client_area(emu: &Emulator, hwnd: u32) -> (i32, i32, i32, i32) {
@@ -3918,7 +3552,7 @@ fn erase_window_background(emu: &mut Emulator, hwnd: u32, rect: WindowRect) -> b
     if brush == 0 {
         return false;
     }
-    let hdc = create_gdi_screen_dc(emu, hwnd);
+    let hdc = create_gdi_client_dc(emu, hwnd);
     let dc = gdi_dc_or_default(emu, hdc);
     if dc.surface == 0 {
         emu.hle.gdi_dcs.remove(&hdc);
@@ -4087,44 +3721,6 @@ fn child_windows_top_to_bottom(emu: &Emulator, parent: u32) -> Vec<u32> {
     hwnds
 }
 
-fn window_fully_obscured_by_higher_top_level(emu: &Emulator, hwnd: u32) -> bool {
-    let Some(window) = emu.hle.window(hwnd) else {
-        return false;
-    };
-    if window.parent != 0 || !window.visible || window.rect.is_empty() {
-        return false;
-    }
-    let rank = top_level_z_rank(emu, window.hwnd);
-    emu.hle.windows.values().any(|other| {
-        top_level_z_rank(emu, other.hwnd) > rank
-            && other.parent == 0
-            && other.visible
-            && !other.rect.is_empty()
-            && rect_contains(other.rect, window.rect)
-    })
-}
-
-fn window_screen_point_occluded_by_higher_top_level(
-    emu: &Emulator,
-    hwnd: u32,
-    x: i32,
-    y: i32,
-) -> bool {
-    let Some(top) = top_level_window_for_hwnd(emu, hwnd) else {
-        return false;
-    };
-    if !top.visible || !top.rect.contains(x, y) {
-        return true;
-    }
-    let rank = top_level_z_rank(emu, top.hwnd);
-    emu.hle.windows.values().any(|other| {
-        top_level_z_rank(emu, other.hwnd) > rank
-            && other.parent == 0
-            && other.visible
-            && other.rect.contains(x, y)
-    })
-}
-
 fn top_level_window_for_hwnd<'a>(emu: &'a Emulator, hwnd: u32) -> Option<&'a HleWindow> {
     let mut window = emu.hle.window(hwnd)?;
     while window.parent != 0 {
@@ -4144,13 +3740,6 @@ fn top_level_z_rank(emu: &Emulator, hwnd: u32) -> u64 {
 
 fn top_level_hwnd_for(emu: &Emulator, hwnd: u32) -> Option<u32> {
     top_level_window_for_hwnd(emu, hwnd).map(|window| window.hwnd)
-}
-
-fn rect_contains(outer: WindowRect, inner: WindowRect) -> bool {
-    outer.left <= inner.left
-        && outer.top <= inner.top
-        && outer.right >= inner.right
-        && outer.bottom >= inner.bottom
 }
 
 fn remove_pending_paint_message(emu: &mut Emulator, hwnd: u32) {

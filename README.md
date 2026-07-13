@@ -27,7 +27,8 @@ DirectDraw, and runtime APIs needed by real games.
 
 The project is not a Wine replacement. It is a compact compatibility runtime
 with deterministic headless output, SDL2 live play, and a browser frontend for
-ZIP-mounted games.
+ZIP-mounted games. Live frontends run through a yield-based scheduler and present
+guest client surfaces through a snapshot/dirty-rect presentation ABI.
 
 ## Status
 
@@ -39,8 +40,10 @@ Current priorities:
 
 1. Improve compatibility for more old Windows games.
 2. Make live play smoother across browser, iOS/iPadOS, and SDL2.
-3. Improve Win32 UI behavior, including messages, timers, dialogs, menus, and controls.
-4. Improve GDI and DirectDraw rendering correctness.
+3. Keep the `wemu_run` scheduler, async VFS path, and snapshot presentation
+   stable across browser, Node wasm, SDL2, and headless runs.
+4. Improve Win32 UI behavior, including messages, timers, dialogs, menus, and controls.
+5. Improve GDI and DirectDraw rendering correctness.
 
 Current limitations:
 
@@ -81,6 +84,10 @@ Safari on iOS/iPadOS.
 - GDI and DirectDraw calls run as host-side HLE code, avoiding a full guest Windows graphics stack for common 2D game paths.
 - Fastmem-style guest memory: guest addresses are directly usable inside a reserved host or wasm address range.
 - No SoftMMU on the hot memory path. Normal guest loads and stores avoid per-access page-table dispatch, which removes a large source of emulator overhead.
+- Yield-based `wemu_run` scheduling lets the browser service async VFS I/O,
+  parked waits, timeouts, and guest stops without blocking the event loop.
+- Snapshot presentation exports HWND metadata, guest client surfaces, dirty
+  rectangles, and RGBA readback; browser and SDL2 own host window presentation.
 - A compact Rust and wasm runtime instead of bundling a full Wine environment.
 
 ## Features
@@ -88,7 +95,10 @@ Safari on iOS/iPadOS.
 - 32-bit PE loading with import resolution and mounted drive paths.
 - i386 CPU interpreter for the user-space subset needed by target games.
 - USER/GDI, Kernel32, WinMM, DirectDraw, CRT, and COM HLE coverage for common game paths.
-- DirectDraw primary presentation as the live frame boundary.
+- Yield-based live scheduler for async I/O, parked waits, timeouts, and guest stops.
+- Rust-owned guest path/VFS policy with native mounts, virtual ZIP files, async
+  browser/Node file requests, and writable overlay behavior.
+- Snapshot-based browser and SDL2 presentation of guest client surfaces.
 - SDL2 live frontend, browser frontend, and Node wasm runner.
 
 ## Building
@@ -157,12 +167,14 @@ Open:
 http://127.0.0.1:8000/
 ```
 
-The browser frontend loads `./wemu.wasm` from `web/` and supports virtual ZIP
-mounting for game archives.
+The browser frontend loads `./wemu.wasm` from `web/`, supports virtual ZIP
+mounting for game archives, and services Rust-issued async VFS requests from
+JavaScript storage.
 
 ## Node Wasm Runner
 
-The Node runner exercises the wasm API without a browser:
+The Node runner exercises the wasm API without a browser. It uses the same
+`wemu_run` yield contract and async VFS request flow as the browser frontend:
 
 ```bash
 node tools/wemu-node.mjs \
@@ -175,6 +187,14 @@ node tools/wemu-node.mjs \
 ```
 
 Use this for wasm regressions before debugging browser DOM behavior.
+
+## Screenshot Policy
+
+Headless, wasm, and SDL2 harness screenshots use guest client surfaces, not
+Rust-drawn Win32 chrome. The selected surface is deterministic: prefer a
+DirectDraw-owned top-level window, then the focused top-level window, then the
+largest visible top-level client surface. If no client surface exists yet, the
+screenshot request fails instead of using a raw backend framebuffer fallback.
 
 ## Testing
 

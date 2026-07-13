@@ -7,6 +7,10 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, "..");
 const defaultWasm = path.join(repo, "target/wasm32-unknown-unknown/release/wemu.wasm");
+const RUN_TIMEOUT = 0;
+const RUN_WAITING = 1;
+const RUN_ASYNC_IO = 2;
+const RUN_STOP_BASE = 10;
 
 function usage() {
   console.error(
@@ -15,6 +19,8 @@ function usage() {
       "       [--wasm target/wasm32-unknown-unknown/release/wemu.wasm]",
       "       [--mount C=/host/dir] [--file C:\\\\path=host/file]",
       "       [--async-vfs] [--max-insns N] [--frontend-fps N] [--screenshot out.png]",
+      "       [--no-screenshot]",
+      "       [--snapshot-json out.json]",
       "       [--trace fs,gdi,ddraw,alloc]",
     ].join("\n"),
   );
@@ -29,8 +35,8 @@ function parseArgs(argv) {
     files: [],
     asyncVfs: false,
     maxInsns: 1_000_000,
-    chunkInsns: 1_000_000,
     screenshot: "/tmp/wemu-wasm.png",
+    snapshotJson: "",
     width: 640,
     height: 480,
     frontendFps: 60,
@@ -71,11 +77,14 @@ function parseArgs(argv) {
       case "--max-insns":
         cfg.maxInsns = parseCount(next(), arg);
         break;
-      case "--chunk-insns":
-        cfg.chunkInsns = parseCount(next(), arg);
-        break;
       case "--screenshot":
         cfg.screenshot = next();
+        break;
+      case "--no-screenshot":
+        cfg.screenshot = "";
+        break;
+      case "--snapshot-json":
+        cfg.snapshotJson = next();
         break;
       case "--width":
         cfg.width = parseCount(next(), arg);
@@ -95,9 +104,6 @@ function parseArgs(argv) {
   }
   if (!cfg.exe) {
     throw new Error("--exe is required");
-  }
-  if (cfg.chunkInsns === 0) {
-    throw new Error("--chunk-insns must be greater than zero");
   }
   return cfg;
 }
@@ -202,14 +208,31 @@ function listFiles(root) {
 function stopName(code) {
   return {
     0: "Running",
-    1: "ExitProcess",
-    2: "MaxInstructions",
-    3: "Breakpoint",
-    4: "HleBooted",
-    5: "CpuHalted",
-    6: "FrontendQuit",
-    7: "Waiting",
+    10: "ExitProcess",
+    11: "MaxInstructions",
+    12: "Breakpoint",
+    13: "HleBooted",
+    14: "CpuHalted",
+    15: "FrontendQuit",
+    16: "Waiting",
   }[code] ?? `Unknown(${code})`;
+}
+
+function isStopResult(code) {
+  return code >= RUN_STOP_BASE;
+}
+
+function runResultName(code) {
+  switch (code) {
+    case RUN_TIMEOUT:
+      return "RunTimeout";
+    case RUN_WAITING:
+      return "RunWaiting";
+    case RUN_ASYNC_IO:
+      return "RunAsyncIo";
+    default:
+      return stopName(code);
+  }
 }
 
 const encoder = new TextEncoder();
@@ -234,7 +257,9 @@ async function main() {
       },
     },
   };
+  const instantiateStarted = performance.now();
   const { instance } = await WebAssembly.instantiate(wasmBytes, imports);
+  const instantiateMs = performance.now() - instantiateStarted;
   e = instance.exports;
   const handle = e.wemu_new(cfg.width, cfg.height);
   if (!handle) {
@@ -315,7 +340,7 @@ async function main() {
     const id = e.wemu_pending_vfs_request_id(handle);
     const kind = e.wemu_pending_vfs_request_kind(handle);
     if (!id || !kind) {
-      return;
+      return false;
     }
     const guest = readUtf8(
       e.wemu_pending_vfs_request_path_ptr(handle),
@@ -331,11 +356,11 @@ async function main() {
       const source = overlay || (vfsFiles.has(key) ? fs.readFileSync(vfsFiles.get(key)) : null);
       if (!source) {
         completeVfs(id, 2, 0);
-        return;
+        return true;
       }
       const bytes = new Uint8Array(source).slice(offset, offset + len);
       completeVfs(id, 0, bytes.length, bytes);
-      return;
+      return true;
     }
     if (kind === 2) {
       const dataPtr = e.wemu_pending_vfs_request_data_ptr(handle);
@@ -360,9 +385,10 @@ async function main() {
       bytes.set(data, offset);
       vfsOverlay.set(key, bytes);
       completeVfs(id, 0, data.length);
-      return;
+      return true;
     }
     completeVfs(id, 5, 0);
+    return true;
   };
 
   if (cfg.asyncVfs) {
@@ -406,30 +432,57 @@ async function main() {
 
   const currentInsns = () => e.wemu_insns_lo(handle) + e.wemu_insns_hi(handle) * 0x1_0000_0000;
   let stop = 0;
+  let lastRun = RUN_TIMEOUT;
+  let nextWakeMs = 0xffffffff;
+  const runStarted = performance.now();
   while (currentInsns() < cfg.maxInsns) {
-    stop = check(e.wemu_run_one_frame(handle, 0, 0), "run frame");
-    serviceVfsRequest();
-    if (stop !== 0) {
+    const result = check(e.wemu_run(handle, 0, 0), "emu_run");
+    lastRun = result;
+    if (result === RUN_ASYNC_IO) {
+      if (!serviceVfsRequest()) {
+        throw new Error("emu_run returned async I/O without a pending VFS request");
+      }
+      continue;
+    }
+    if (result === RUN_WAITING) {
+      nextWakeMs = e.wemu_next_wake_ms(handle) >>> 0;
       break;
     }
+    if (result === RUN_TIMEOUT) {
+      continue;
+    }
+    if (isStopResult(result)) {
+      stop = result;
+      break;
+    }
+    throw new Error(`unknown emu_run result ${result}`);
+  }
+  const runMs = performance.now() - runStarted;
+
+  if (cfg.snapshotJson) {
+    const snapshotPtr = e.wemu_snapshot_json_ptr(handle);
+    const snapshotLen = e.wemu_snapshot_json_len(handle);
+    fs.writeFileSync(cfg.snapshotJson, readUtf8(snapshotPtr, snapshotLen));
   }
 
-  check(e.wemu_screenshot_png(handle), "screenshot");
-  const pngPtr = e.wemu_blob_ptr(handle);
-  const pngLen = e.wemu_blob_len(handle);
-  fs.writeFileSync(cfg.screenshot, new Uint8Array(e.memory.buffer, pngPtr, pngLen));
+  if (cfg.screenshot) {
+    check(e.wemu_screenshot_png(handle), "screenshot");
+    const pngPtr = e.wemu_blob_ptr(handle);
+    const pngLen = e.wemu_blob_len(handle);
+    fs.writeFileSync(cfg.screenshot, new Uint8Array(e.memory.buffer, pngPtr, pngLen));
+  }
 
   const insns = currentInsns();
   const exitCode = e.wemu_exit_code(handle);
   console.log(
-    `wemu wasm stopped=${stopName(stop)} exit_code=${exitCode} insns=${insns} eip=${e
+    `wemu wasm stopped=${stopName(stop)} run_result=${runResultName(lastRun)} next_wake_ms=${nextWakeMs} exit_code=${exitCode} insns=${insns} instantiate_ms=${instantiateMs.toFixed(3)} run_ms=${runMs.toFixed(3)} eip=${e
       .wemu_eip(handle)
       .toString(16)
       .padStart(8, "0")} eax=${e.wemu_reg(handle, 0).toString(16).padStart(8, "0")} esp=${e
       .wemu_reg(handle, 4)
       .toString(16)
       .padStart(8, "0")} last_hle=${lastHle() || "-"} mounted_files=${mounted} screenshot=${
-      cfg.screenshot
+      cfg.screenshot || "-"
     }`,
   );
   e.wemu_destroy(handle);

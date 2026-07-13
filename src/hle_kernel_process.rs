@@ -988,7 +988,7 @@ fn hle_get_window_thread_process_id(emu: &mut Emulator, _: &HleEntry) -> HleResu
 }
 
 // BOOL SetProcessDefaultLayout(DWORD layout)
-// Accept layout changes without altering the fixed framebuffer.
+// Accept layout changes without altering the fixed logical display.
 fn hle_set_process_default_layout(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     ret(emu, 1);
     HleResult::Retn(4)

@@ -1,4 +1,6 @@
 #[cfg(feature = "sdl2")]
+use std::collections::{HashMap, HashSet};
+#[cfg(feature = "sdl2")]
 use std::io::{Read, Write};
 #[cfg(feature = "sdl2")]
 use std::net::{TcpListener, TcpStream};
@@ -14,8 +16,13 @@ use std::thread;
 #[cfg(feature = "sdl2")]
 use std::time::Duration;
 
+use crate::hle::{PresentationSnapshot, RectI};
+#[cfg(feature = "sdl2")]
+use crate::hle::{SurfaceSnapshot, WindowSnapshot};
+#[cfg(feature = "sdl2")]
+use crate::png;
 use crate::Error;
-use crate::{png, Result};
+use crate::Result;
 
 #[cfg(all(feature = "sdl2", unix))]
 const SIGUSR1: i32 = 10;
@@ -65,27 +72,37 @@ pub enum BackendEvent {
     MouseButtonUp { x: u32, y: u32 },
     MouseRightButtonDown { x: u32, y: u32 },
     MouseRightButtonUp { x: u32, y: u32 },
+    MouseMoveHwnd { hwnd: u32, x: u32, y: u32 },
+    MouseButtonDownHwnd { hwnd: u32, x: u32, y: u32 },
+    MouseButtonUpHwnd { hwnd: u32, x: u32, y: u32 },
+    MouseRightButtonDownHwnd { hwnd: u32, x: u32, y: u32 },
+    MouseRightButtonUpHwnd { hwnd: u32, x: u32, y: u32 },
     KeyDown { vk: u32 },
     KeyUp { vk: u32 },
     TextInput { text: String },
     Text { text: String },
 }
 
+#[allow(dead_code)]
+pub struct SurfaceUpdate {
+    pub(crate) surface: u32,
+    pub(crate) rect: RectI,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+}
+
 pub trait Backend {
     fn width(&self) -> u32;
     fn height(&self) -> u32;
-    fn framebuffer(&self) -> &[u8];
-    fn framebuffer_mut(&mut self) -> &mut [u8];
-    fn resize(&mut self, width: u32, height: u32) -> Result<()>;
-    fn present_bgra(
+    fn uses_snapshot_presentation(&self) -> bool {
+        false
+    }
+    fn present_snapshot(
         &mut self,
-        src: &[u8],
-        width: u32,
-        height: u32,
-        pitch: u32,
-        bpp: u32,
-    ) -> Result<()>;
-    fn present(&mut self) -> Result<()> {
+        _snapshot: &PresentationSnapshot,
+        _updates: &[SurfaceUpdate],
+    ) -> Result<()> {
         Ok(())
     }
     fn wants_event_poll(&self) -> bool {
@@ -103,7 +120,6 @@ pub trait Backend {
 pub struct HeadlessBackend {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
     wall_clock: bool,
 }
 
@@ -117,11 +133,9 @@ impl HeadlessBackend {
     }
 
     fn with_clock(width: u32, height: u32, wall_clock: bool) -> Self {
-        let rgba = black_framebuffer(width, height).unwrap_or_default();
         Self {
-            width,
-            height,
-            rgba,
+            width: width.max(1),
+            height: height.max(1),
             wall_clock,
         }
     }
@@ -136,58 +150,20 @@ impl Backend for HeadlessBackend {
         self.height
     }
 
-    fn framebuffer(&self) -> &[u8] {
-        &self.rgba
-    }
-
-    fn framebuffer_mut(&mut self) -> &mut [u8] {
-        &mut self.rgba
-    }
-
-    fn resize(&mut self, width: u32, height: u32) -> Result<()> {
-        let width = width.max(1);
-        let height = height.max(1);
-        if self.width == width && self.height == height {
-            return Ok(());
-        }
-        self.rgba = black_framebuffer(width, height)?;
-        self.width = width;
-        self.height = height;
-        Ok(())
-    }
-
-    fn present_bgra(
-        &mut self,
-        src: &[u8],
-        width: u32,
-        height: u32,
-        pitch: u32,
-        bpp: u32,
-    ) -> Result<()> {
-        copy_bgra_to_rgba(
-            &mut self.rgba,
-            self.width,
-            self.height,
-            src,
-            width,
-            height,
-            pitch,
-            bpp,
-        );
-        Ok(())
-    }
-
     fn uses_wall_clock(&self) -> bool {
         self.wall_clock
     }
 
-    fn write_png(&self, path: &Path) -> Result<()> {
-        png::write_rgba_png(path, self.width, self.height, &self.rgba)
+    fn write_png(&self, _path: &Path) -> Result<()> {
+        Err(Error::Hle(
+            "headless backend has no raw framebuffer; use presentation surfaces".to_string(),
+        ))
     }
 }
 
-fn black_framebuffer(width: u32, height: u32) -> Result<Vec<u8>> {
-    let len = framebuffer_len(width.max(1), height.max(1))?;
+#[cfg(feature = "sdl2")]
+fn black_rgba_buffer(width: u32, height: u32) -> Result<Vec<u8>> {
+    let len = rgba_buffer_len(width.max(1), height.max(1))?;
     let mut rgba = vec![0; len];
     for px in rgba.chunks_mut(4) {
         px.copy_from_slice(&[0, 0, 0, 255]);
@@ -195,93 +171,38 @@ fn black_framebuffer(width: u32, height: u32) -> Result<Vec<u8>> {
     Ok(rgba)
 }
 
-fn framebuffer_len(width: u32, height: u32) -> Result<usize> {
+#[cfg(feature = "sdl2")]
+fn rgba_buffer_len(width: u32, height: u32) -> Result<usize> {
     width
         .checked_mul(height)
         .and_then(|pixels| pixels.checked_mul(4))
         .map(|bytes| bytes as usize)
-        .ok_or_else(|| Error::Hle(format!("framebuffer size overflow {width}x{height}")))
+        .ok_or_else(|| Error::Hle(format!("RGBA buffer size overflow {width}x{height}")))
 }
 
-fn copy_bgra_to_rgba(
-    rgba: &mut [u8],
-    dst_width: u32,
-    dst_height: u32,
-    src: &[u8],
+#[cfg(feature = "sdl2")]
+struct SdlWindowState {
+    surface: u32,
+    window_id: u32,
     width: u32,
     height: u32,
-    pitch: u32,
-    bpp: u32,
-) {
-    let copy_w = dst_width.min(width) as usize;
-    let copy_h = dst_height.min(height) as usize;
-    match bpp {
-        8 => {
-            for y in 0..copy_h {
-                let row = &src[(y * pitch as usize)..];
-                for (x, value) in row.iter().take(copy_w).enumerate() {
-                    let dst = (y * dst_width as usize + x) * 4;
-                    rgba[dst] = *value;
-                    rgba[dst + 1] = *value;
-                    rgba[dst + 2] = *value;
-                    rgba[dst + 3] = 255;
-                }
-            }
-        }
-        16 | 15 => {
-            for y in 0..copy_h {
-                let row = &src[(y * pitch as usize)..];
-                for x in 0..copy_w {
-                    let v = u16::from_le_bytes([row[x * 2], row[x * 2 + 1]]);
-                    let r = ((v >> 11) & 0x1f) as u8;
-                    let g = ((v >> 5) & 0x3f) as u8;
-                    let b = (v & 0x1f) as u8;
-                    let dst = (y * dst_width as usize + x) * 4;
-                    rgba[dst] = (r << 3) | (r >> 2);
-                    rgba[dst + 1] = (g << 2) | (g >> 4);
-                    rgba[dst + 2] = (b << 3) | (b >> 2);
-                    rgba[dst + 3] = 255;
-                }
-            }
-        }
-        24 => {
-            for y in 0..copy_h {
-                let row = &src[(y * pitch as usize)..];
-                for x in 0..copy_w {
-                    let dst = (y * dst_width as usize + x) * 4;
-                    rgba[dst] = row[x * 3 + 2];
-                    rgba[dst + 1] = row[x * 3 + 1];
-                    rgba[dst + 2] = row[x * 3];
-                    rgba[dst + 3] = 255;
-                }
-            }
-        }
-        _ => {
-            for y in 0..copy_h {
-                let row = &src[(y * pitch as usize)..];
-                for x in 0..copy_w {
-                    let dst = (y * dst_width as usize + x) * 4;
-                    rgba[dst] = row[x * 4 + 2];
-                    rgba[dst + 1] = row[x * 4 + 1];
-                    rgba[dst + 2] = row[x * 4];
-                    rgba[dst + 3] = 255;
-                }
-            }
-        }
-    }
+    rgba: Vec<u8>,
+    // SDL textures are renderer-owned; keep texture before canvas so it drops
+    // before the renderer it belongs to.
+    texture: sdl2::render::Texture<'static>,
+    canvas: sdl2::render::Canvas<sdl2::video::Window>,
 }
 
 #[cfg(feature = "sdl2")]
 pub struct SdlBackend {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
     _sdl: sdl2::Sdl,
+    video: sdl2::VideoSubsystem,
     event_pump: sdl2::EventPump,
-    // SDL textures are tied to the renderer. Store the texture before the
-    // canvas so it is destroyed before the renderer at shutdown.
-    texture: sdl2::render::Texture<'static>,
-    canvas: sdl2::render::Canvas<sdl2::video::Window>,
+    snapshot_windows: HashMap<u32, SdlWindowState>,
+    sdl_window_to_hwnd: HashMap<u32, u32>,
+    snapshot_screenshot_hwnd: u32,
     ws: Option<SdlWsControl>,
 }
 
@@ -294,35 +215,16 @@ impl SdlBackend {
             .or_else(|| std::env::var("WEMU_SDL_WS").ok());
         let sdl = sdl2::init().map_err(sdl_error)?;
         let video = sdl.video().map_err(sdl_error)?;
-        let window = video
-            .window("wemu", width, height)
-            .position_centered()
-            .build()
-            .map_err(sdl_error)?;
-        let mut canvas = window.into_canvas().software().build().map_err(sdl_error)?;
-        canvas.set_logical_size(width, height).map_err(sdl_error)?;
-        let texture_creator = canvas.texture_creator();
-        let texture = texture_creator
-            .create_texture_streaming(sdl2::pixels::PixelFormatEnum::ABGR8888, width, height)
-            .map_err(sdl_error)?;
-        // The texture lifetime in rust-sdl2 models the renderer relationship.
-        // It does not borrow the local TextureCreator after construction; the
-        // field order above makes the texture drop before the canvas/renderer.
-        let texture = unsafe {
-            std::mem::transmute::<sdl2::render::Texture<'_>, sdl2::render::Texture<'static>>(
-                texture,
-            )
-        };
         let event_pump = sdl.event_pump().map_err(sdl_error)?;
-        let rgba = black_framebuffer(width, height)?;
         Ok(Self {
-            width,
-            height,
-            rgba,
+            width: width.max(1),
+            height: height.max(1),
             _sdl: sdl,
+            video,
             event_pump,
-            texture,
-            canvas,
+            snapshot_windows: HashMap::new(),
+            sdl_window_to_hwnd: HashMap::new(),
+            snapshot_screenshot_hwnd: 0,
             ws: ws_addr.as_deref().map(start_sdl_ws_control).transpose()?,
         })
     }
@@ -351,11 +253,112 @@ impl SdlBackend {
             match cmd {
                 SdlWsCommand::Event(event) => events.push(event),
                 SdlWsCommand::Screenshot { reply } => {
-                    let result = png::encode_rgba_png(self.width, self.height, &self.rgba);
+                    let result = self.screenshot_png();
                     let _ = reply.send(result);
                 }
             }
         }
+    }
+
+    fn create_snapshot_window(
+        video: &sdl2::VideoSubsystem,
+        window: &WindowSnapshot,
+        surface: &SurfaceSnapshot,
+    ) -> Result<SdlWindowState> {
+        let width = surface.width.max(1);
+        let height = surface.height.max(1);
+        let title = sdl_window_title(window);
+        let sdl_window = video
+            .window(&title, width, height)
+            .position(window.rect.left, window.rect.top)
+            .build()
+            .map_err(sdl_error)?;
+        let mut canvas = sdl_window
+            .into_canvas()
+            .software()
+            .build()
+            .map_err(sdl_error)?;
+        canvas.set_logical_size(width, height).map_err(sdl_error)?;
+        let rgba = black_rgba_buffer(width, height)?;
+        let mut texture = Self::create_texture(&canvas, width, height)?;
+        texture
+            .update(None, &rgba, width as usize * 4)
+            .map_err(sdl_error)?;
+        let window_id = canvas.window().id();
+        Ok(SdlWindowState {
+            surface: surface.handle,
+            window_id,
+            width,
+            height,
+            rgba,
+            texture,
+            canvas,
+        })
+    }
+
+    fn create_texture(
+        canvas: &sdl2::render::Canvas<sdl2::video::Window>,
+        width: u32,
+        height: u32,
+    ) -> Result<sdl2::render::Texture<'static>> {
+        let texture_creator = canvas.texture_creator();
+        let texture = texture_creator
+            .create_texture_streaming(sdl2::pixels::PixelFormatEnum::ABGR8888, width, height)
+            .map_err(sdl_error)?;
+        // The texture is renderer-owned after creation. The containing structs
+        // drop texture fields before their canvases.
+        Ok(unsafe {
+            std::mem::transmute::<sdl2::render::Texture<'_>, sdl2::render::Texture<'static>>(
+                texture,
+            )
+        })
+    }
+
+    fn resize_snapshot_window(state: &mut SdlWindowState, surface: &SurfaceSnapshot) -> Result<()> {
+        let width = surface.width.max(1);
+        let height = surface.height.max(1);
+        state.surface = surface.handle;
+        if state.width == width && state.height == height {
+            return Ok(());
+        }
+        state
+            .canvas
+            .window_mut()
+            .set_size(width, height)
+            .map_err(sdl_error)?;
+        state
+            .canvas
+            .set_logical_size(width, height)
+            .map_err(sdl_error)?;
+        state.texture = Self::create_texture(&state.canvas, width, height)?;
+        state.rgba = black_rgba_buffer(width, height)?;
+        state
+            .texture
+            .update(None, &state.rgba, width as usize * 4)
+            .map_err(sdl_error)?;
+        state.width = width;
+        state.height = height;
+        Ok(())
+    }
+
+    fn hwnd_mouse_target(&self, window_id: u32, x: i32, y: i32) -> Option<(u32, u32, u32)> {
+        let hwnd = *self.sdl_window_to_hwnd.get(&window_id)?;
+        let state = self.snapshot_windows.get(&hwnd)?;
+        let (x, y) = Self::sdl_xy(state.width, state.height, x, y);
+        Some((hwnd, x, y))
+    }
+
+    fn screenshot_png(&self) -> Result<Vec<u8>> {
+        if let Some(state) = self
+            .snapshot_windows
+            .get(&self.snapshot_screenshot_hwnd)
+            .or_else(|| self.snapshot_windows.values().next())
+        {
+            return png::encode_rgba_png(state.width, state.height, &state.rgba);
+        }
+        Err(Error::Hle(
+            "SDL snapshot screenshot requested before any snapshot window exists".to_string(),
+        ))
     }
 }
 
@@ -369,73 +372,89 @@ impl Backend for SdlBackend {
         self.height
     }
 
-    fn framebuffer(&self) -> &[u8] {
-        &self.rgba
+    fn uses_snapshot_presentation(&self) -> bool {
+        true
     }
 
-    fn framebuffer_mut(&mut self) -> &mut [u8] {
-        &mut self.rgba
-    }
-
-    fn resize(&mut self, width: u32, height: u32) -> Result<()> {
-        let width = width.max(1);
-        let height = height.max(1);
-        if self.width == width && self.height == height {
-            return Ok(());
-        }
-        self.canvas
-            .window_mut()
-            .set_size(width, height)
-            .map_err(sdl_error)?;
-        self.canvas
-            .set_logical_size(width, height)
-            .map_err(sdl_error)?;
-        let texture_creator = self.canvas.texture_creator();
-        let texture = texture_creator
-            .create_texture_streaming(sdl2::pixels::PixelFormatEnum::ABGR8888, width, height)
-            .map_err(sdl_error)?;
-        // See SdlBackend::new: the texture is renderer-owned after creation.
-        let texture = unsafe {
-            std::mem::transmute::<sdl2::render::Texture<'_>, sdl2::render::Texture<'static>>(
-                texture,
-            )
-        };
-        self.texture = texture;
-        self.rgba = black_framebuffer(width, height)?;
-        self.width = width;
-        self.height = height;
-        Ok(())
-    }
-
-    fn present_bgra(
+    fn present_snapshot(
         &mut self,
-        src: &[u8],
-        width: u32,
-        height: u32,
-        pitch: u32,
-        bpp: u32,
+        snapshot: &PresentationSnapshot,
+        updates: &[SurfaceUpdate],
     ) -> Result<()> {
-        copy_bgra_to_rgba(
-            &mut self.rgba,
-            self.width,
-            self.height,
-            src,
-            width,
-            height,
-            pitch,
-            bpp,
-        );
-        self.present()
-    }
+        use sdl2::video::WindowPos;
 
-    fn present(&mut self) -> Result<()> {
-        self.texture
-            .update(None, &self.rgba, self.width as usize * 4)
-            .map_err(sdl_error)?;
-        self.canvas
-            .copy(&self.texture, None, None)
-            .map_err(sdl_error)?;
-        self.canvas.present();
+        let surfaces = snapshot
+            .surfaces
+            .iter()
+            .map(|surface| (surface.handle, surface))
+            .collect::<HashMap<_, _>>();
+        let mut live = HashSet::new();
+        for window in snapshot
+            .windows
+            .iter()
+            .filter(|window| window.parent == 0 && window.visible && window.client_surface != 0)
+        {
+            let Some(surface) = surfaces.get(&window.client_surface).copied() else {
+                continue;
+            };
+            live.insert(window.hwnd);
+            if !self.snapshot_windows.contains_key(&window.hwnd) {
+                let state = Self::create_snapshot_window(&self.video, window, surface)?;
+                self.sdl_window_to_hwnd.insert(state.window_id, window.hwnd);
+                self.snapshot_windows.insert(window.hwnd, state);
+            }
+            let state = self.snapshot_windows.get_mut(&window.hwnd).unwrap();
+            state
+                .canvas
+                .window_mut()
+                .set_title(&sdl_window_title(window))
+                .map_err(sdl_error)?;
+            state.canvas.window_mut().set_position(
+                WindowPos::Positioned(window.rect.left),
+                WindowPos::Positioned(window.rect.top),
+            );
+            Self::resize_snapshot_window(state, surface)?;
+        }
+
+        let stale = self
+            .snapshot_windows
+            .keys()
+            .copied()
+            .filter(|hwnd| !live.contains(hwnd))
+            .collect::<Vec<_>>();
+        for hwnd in stale {
+            if let Some(state) = self.snapshot_windows.remove(&hwnd) {
+                self.sdl_window_to_hwnd.remove(&state.window_id);
+            }
+        }
+        self.snapshot_screenshot_hwnd = choose_snapshot_screenshot_hwnd(snapshot, &surfaces);
+
+        for update in updates {
+            for state in self.snapshot_windows.values_mut() {
+                if state.surface != update.surface {
+                    continue;
+                }
+                copy_surface_update_to_rgba(&mut state.rgba, state.width, state.height, update);
+                let rect = sdl2::rect::Rect::new(
+                    update.rect.left,
+                    update.rect.top,
+                    update.width,
+                    update.height,
+                );
+                state
+                    .texture
+                    .update(Some(rect), &update.rgba, update.width as usize * 4)
+                    .map_err(sdl_error)?;
+            }
+        }
+
+        for state in self.snapshot_windows.values_mut() {
+            state
+                .canvas
+                .copy(&state.texture, None, None)
+                .map_err(sdl_error)?;
+            state.canvas.present();
+        }
         self.maybe_write_signal_screenshot();
         Ok(())
     }
@@ -456,48 +475,75 @@ impl Backend for SdlBackend {
         let mut events = Vec::new();
         let width = self.width;
         let height = self.height;
-        for event in self.event_pump.poll_iter() {
+        let sdl_events = self.event_pump.poll_iter().collect::<Vec<_>>();
+        for event in sdl_events {
             match event {
                 Event::Quit { .. } => events.push(BackendEvent::Quit),
-                Event::MouseMotion { x, y, .. } => {
-                    let (x, y) = Self::sdl_xy(width, height, x, y);
-                    events.push(BackendEvent::MouseMove { x, y });
+                Event::MouseMotion {
+                    window_id, x, y, ..
+                } => {
+                    if let Some((hwnd, x, y)) = self.hwnd_mouse_target(window_id, x, y) {
+                        events.push(BackendEvent::MouseMoveHwnd { hwnd, x, y });
+                    } else {
+                        let (x, y) = Self::sdl_xy(width, height, x, y);
+                        events.push(BackendEvent::MouseMove { x, y });
+                    }
                 }
                 Event::MouseButtonDown {
                     mouse_btn: MouseButton::Left,
+                    window_id,
                     x,
                     y,
                     ..
                 } => {
-                    let (x, y) = Self::sdl_xy(width, height, x, y);
-                    events.push(BackendEvent::MouseButtonDown { x, y });
+                    if let Some((hwnd, x, y)) = self.hwnd_mouse_target(window_id, x, y) {
+                        events.push(BackendEvent::MouseButtonDownHwnd { hwnd, x, y });
+                    } else {
+                        let (x, y) = Self::sdl_xy(width, height, x, y);
+                        events.push(BackendEvent::MouseButtonDown { x, y });
+                    }
                 }
                 Event::MouseButtonUp {
                     mouse_btn: MouseButton::Left,
+                    window_id,
                     x,
                     y,
                     ..
                 } => {
-                    let (x, y) = Self::sdl_xy(width, height, x, y);
-                    events.push(BackendEvent::MouseButtonUp { x, y });
+                    if let Some((hwnd, x, y)) = self.hwnd_mouse_target(window_id, x, y) {
+                        events.push(BackendEvent::MouseButtonUpHwnd { hwnd, x, y });
+                    } else {
+                        let (x, y) = Self::sdl_xy(width, height, x, y);
+                        events.push(BackendEvent::MouseButtonUp { x, y });
+                    }
                 }
                 Event::MouseButtonDown {
                     mouse_btn: MouseButton::Right,
+                    window_id,
                     x,
                     y,
                     ..
                 } => {
-                    let (x, y) = Self::sdl_xy(width, height, x, y);
-                    events.push(BackendEvent::MouseRightButtonDown { x, y });
+                    if let Some((hwnd, x, y)) = self.hwnd_mouse_target(window_id, x, y) {
+                        events.push(BackendEvent::MouseRightButtonDownHwnd { hwnd, x, y });
+                    } else {
+                        let (x, y) = Self::sdl_xy(width, height, x, y);
+                        events.push(BackendEvent::MouseRightButtonDown { x, y });
+                    }
                 }
                 Event::MouseButtonUp {
                     mouse_btn: MouseButton::Right,
+                    window_id,
                     x,
                     y,
                     ..
                 } => {
-                    let (x, y) = Self::sdl_xy(width, height, x, y);
-                    events.push(BackendEvent::MouseRightButtonUp { x, y });
+                    if let Some((hwnd, x, y)) = self.hwnd_mouse_target(window_id, x, y) {
+                        events.push(BackendEvent::MouseRightButtonUpHwnd { hwnd, x, y });
+                    } else {
+                        let (x, y) = Self::sdl_xy(width, height, x, y);
+                        events.push(BackendEvent::MouseRightButtonUp { x, y });
+                    }
                 }
                 Event::KeyDown {
                     keycode: Some(keycode),
@@ -527,7 +573,90 @@ impl Backend for SdlBackend {
     }
 
     fn write_png(&self, path: &Path) -> Result<()> {
-        png::write_rgba_png(path, self.width, self.height, &self.rgba)
+        let png = self.screenshot_png()?;
+        std::fs::write(path, png).map_err(Error::Io)
+    }
+}
+
+#[cfg(feature = "sdl2")]
+fn choose_snapshot_screenshot_hwnd(
+    snapshot: &PresentationSnapshot,
+    surfaces: &HashMap<u32, &SurfaceSnapshot>,
+) -> u32 {
+    let candidates = snapshot
+        .windows
+        .iter()
+        .filter(|window| window.parent == 0 && window.visible && window.client_surface != 0)
+        .filter(|window| surfaces.contains_key(&window.client_surface))
+        .collect::<Vec<_>>();
+    candidates
+        .iter()
+        .copied()
+        .filter(|window| window.ddraw_owned)
+        .max_by_key(|window| {
+            (
+                u32::from(window.hwnd == snapshot.active_hwnd),
+                window.z,
+                window.hwnd,
+            )
+        })
+        .or_else(|| {
+            (snapshot.focus_hwnd != 0).then(|| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|window| window.hwnd == snapshot.active_hwnd)
+            })?
+        })
+        .or_else(|| {
+            candidates.iter().copied().max_by_key(|window| {
+                let surface = surfaces.get(&window.client_surface).unwrap();
+                (
+                    surface.width.saturating_mul(surface.height),
+                    window.z,
+                    window.hwnd,
+                )
+            })
+        })
+        .map(|window| window.hwnd)
+        .unwrap_or(0)
+}
+
+#[cfg(feature = "sdl2")]
+fn sdl_window_title(window: &WindowSnapshot) -> String {
+    let title = if !window.title.is_empty() {
+        window.title.clone()
+    } else if !window.class_name.is_empty() {
+        window.class_name.clone()
+    } else {
+        format!("HWND {:08x}", window.hwnd)
+    };
+    title.replace('\0', " ")
+}
+
+#[cfg(feature = "sdl2")]
+fn copy_surface_update_to_rgba(
+    rgba: &mut [u8],
+    surface_width: u32,
+    surface_height: u32,
+    update: &SurfaceUpdate,
+) {
+    if update.width == 0 || update.height == 0 {
+        return;
+    }
+    let left = update.rect.left.max(0) as u32;
+    let top = update.rect.top.max(0) as u32;
+    if left >= surface_width || top >= surface_height {
+        return;
+    }
+    let copy_w = update.width.min(surface_width - left) as usize;
+    let copy_h = update.height.min(surface_height - top) as usize;
+    let src_stride = update.width as usize * 4;
+    let dst_stride = surface_width as usize * 4;
+    for row in 0..copy_h {
+        let src = row * src_stride;
+        let dst = (top as usize + row) * dst_stride + left as usize * 4;
+        rgba[dst..dst + copy_w * 4].copy_from_slice(&update.rgba[src..src + copy_w * 4]);
     }
 }
 
@@ -668,29 +797,25 @@ fn handle_ws_text_command(
             }
         }
         "move" | "down" | "up" | "rightdown" | "rightup" => {
-            let Some((x, y)) = parse_ws_xy(parts.next(), parts.next()) else {
-                write_ws_frame(stream, 0x1, b"err expected x y\n")?;
+            let Some(target) = parse_ws_mouse_target(parts.next(), parts.next(), parts.next())
+            else {
+                write_ws_frame(stream, 0x1, b"err expected [hwnd] x y\n")?;
                 return Ok(());
             };
-            let event = match cmd {
-                "move" => BackendEvent::MouseMove { x, y },
-                "down" => BackendEvent::MouseButtonDown { x, y },
-                "up" => BackendEvent::MouseButtonUp { x, y },
-                "rightdown" => BackendEvent::MouseRightButtonDown { x, y },
-                _ => BackendEvent::MouseRightButtonUp { x, y },
-            };
+            let event = ws_mouse_event(cmd, target);
             send_ws_event(tx, event, stream)?;
         }
         "click" => {
-            let Some((x, y)) = parse_ws_xy(parts.next(), parts.next()) else {
-                write_ws_frame(stream, 0x1, b"err expected x y\n")?;
+            let Some(target) = parse_ws_mouse_target(parts.next(), parts.next(), parts.next())
+            else {
+                write_ws_frame(stream, 0x1, b"err expected [hwnd] x y\n")?;
                 return Ok(());
             };
             if tx
-                .send(SdlWsCommand::Event(BackendEvent::MouseButtonDown { x, y }))
+                .send(SdlWsCommand::Event(ws_mouse_event("down", target)))
                 .is_err()
                 || tx
-                    .send(SdlWsCommand::Event(BackendEvent::MouseButtonUp { x, y }))
+                    .send(SdlWsCommand::Event(ws_mouse_event("up", target)))
                     .is_err()
             {
                 write_ws_frame(stream, 0x1, b"err emulator channel closed\n")?;
@@ -699,21 +824,16 @@ fn handle_ws_text_command(
             }
         }
         "rightclick" => {
-            let Some((x, y)) = parse_ws_xy(parts.next(), parts.next()) else {
-                write_ws_frame(stream, 0x1, b"err expected x y\n")?;
+            let Some(target) = parse_ws_mouse_target(parts.next(), parts.next(), parts.next())
+            else {
+                write_ws_frame(stream, 0x1, b"err expected [hwnd] x y\n")?;
                 return Ok(());
             };
             if tx
-                .send(SdlWsCommand::Event(BackendEvent::MouseRightButtonDown {
-                    x,
-                    y,
-                }))
+                .send(SdlWsCommand::Event(ws_mouse_event("rightdown", target)))
                 .is_err()
                 || tx
-                    .send(SdlWsCommand::Event(BackendEvent::MouseRightButtonUp {
-                        x,
-                        y,
-                    }))
+                    .send(SdlWsCommand::Event(ws_mouse_event("rightup", target)))
                     .is_err()
             {
                 write_ws_frame(stream, 0x1, b"err emulator channel closed\n")?;
@@ -757,8 +877,72 @@ fn send_ws_event(
 }
 
 #[cfg(feature = "sdl2")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WsMouseTarget {
+    Legacy { x: u32, y: u32 },
+    Hwnd { hwnd: u32, x: u32, y: u32 },
+}
+
+#[cfg(feature = "sdl2")]
+fn ws_mouse_event(cmd: &str, target: WsMouseTarget) -> BackendEvent {
+    match (cmd, target) {
+        ("move", WsMouseTarget::Legacy { x, y }) => BackendEvent::MouseMove { x, y },
+        ("down", WsMouseTarget::Legacy { x, y }) => BackendEvent::MouseButtonDown { x, y },
+        ("up", WsMouseTarget::Legacy { x, y }) => BackendEvent::MouseButtonUp { x, y },
+        ("rightdown", WsMouseTarget::Legacy { x, y }) => {
+            BackendEvent::MouseRightButtonDown { x, y }
+        }
+        ("rightup", WsMouseTarget::Legacy { x, y }) => BackendEvent::MouseRightButtonUp { x, y },
+        ("move", WsMouseTarget::Hwnd { hwnd, x, y }) => BackendEvent::MouseMoveHwnd { hwnd, x, y },
+        ("down", WsMouseTarget::Hwnd { hwnd, x, y }) => {
+            BackendEvent::MouseButtonDownHwnd { hwnd, x, y }
+        }
+        ("up", WsMouseTarget::Hwnd { hwnd, x, y }) => {
+            BackendEvent::MouseButtonUpHwnd { hwnd, x, y }
+        }
+        ("rightdown", WsMouseTarget::Hwnd { hwnd, x, y }) => {
+            BackendEvent::MouseRightButtonDownHwnd { hwnd, x, y }
+        }
+        ("rightup", WsMouseTarget::Hwnd { hwnd, x, y }) => {
+            BackendEvent::MouseRightButtonUpHwnd { hwnd, x, y }
+        }
+        _ => unreachable!("unknown websocket mouse command {cmd}"),
+    }
+}
+
+#[cfg(feature = "sdl2")]
+fn parse_ws_mouse_target(
+    first: Option<&str>,
+    second: Option<&str>,
+    third: Option<&str>,
+) -> Option<WsMouseTarget> {
+    match (first, second, third) {
+        (Some(x), Some(y), None) => {
+            parse_ws_xy(Some(x), Some(y)).map(|(x, y)| WsMouseTarget::Legacy { x, y })
+        }
+        (Some(hwnd), Some(x), Some(y)) => Some(WsMouseTarget::Hwnd {
+            hwnd: parse_ws_u32(hwnd)?,
+            x: parse_ws_u32(x)?,
+            y: parse_ws_u32(y)?,
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "sdl2")]
 fn parse_ws_xy(x: Option<&str>, y: Option<&str>) -> Option<(u32, u32)> {
-    Some((x?.parse().ok()?, y?.parse().ok()?))
+    Some((parse_ws_u32(x?)?, parse_ws_u32(y?)?))
+}
+
+#[cfg(feature = "sdl2")]
+fn parse_ws_u32(value: &str) -> Option<u32> {
+    value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .map_or_else(
+            || value.parse().ok(),
+            |hex| u32::from_str_radix(hex, 16).ok(),
+        )
 }
 
 #[cfg(feature = "sdl2")]
@@ -1062,44 +1246,47 @@ mod tests {
     use super::{Backend, HeadlessBackend};
 
     #[test]
-    fn present_bgra_converts_rgb565_to_rgba() {
-        let mut backend = HeadlessBackend::new(2, 1);
-        let src = [
-            0x00, 0xf8, // red
-            0xe0, 0x07, // green
-        ];
-
-        backend.present_bgra(&src, 2, 1, 4, 16).unwrap();
-
-        assert_eq!(
-            &backend.framebuffer_mut()[..8],
-            &[255, 0, 0, 255, 0, 255, 0, 255]
-        );
-    }
-
-    #[test]
-    fn present_bgra_converts_bgr24_to_rgba() {
-        let mut backend = HeadlessBackend::new(1, 1);
-        let src = [3, 2, 1];
-
-        backend.present_bgra(&src, 1, 1, 3, 24).unwrap();
-
-        assert_eq!(&backend.framebuffer_mut()[..4], &[1, 2, 3, 255]);
-    }
-
-    #[test]
-    fn headless_resize_updates_dimensions_and_clears_framebuffer() {
-        let mut backend = HeadlessBackend::new(1, 1);
-        backend.framebuffer_mut()[..4].copy_from_slice(&[9, 8, 7, 255]);
-
-        backend.resize(3, 2).unwrap();
+    fn headless_backend_only_reports_logical_dimensions() {
+        let backend = HeadlessBackend::new(3, 2);
 
         assert_eq!(backend.width(), 3);
         assert_eq!(backend.height(), 2);
-        assert_eq!(backend.framebuffer().len(), 3 * 2 * 4);
-        assert!(backend
-            .framebuffer()
-            .chunks_exact(4)
-            .all(|px| px == [0, 0, 0, 255]));
+    }
+
+    #[cfg(feature = "sdl2")]
+    #[test]
+    fn parse_ws_mouse_target_supports_legacy_and_hwnd_forms() {
+        assert_eq!(
+            super::parse_ws_mouse_target(Some("12"), Some("34"), None),
+            Some(super::WsMouseTarget::Legacy { x: 12, y: 34 })
+        );
+        assert_eq!(
+            super::parse_ws_mouse_target(Some("0x20001"), Some("12"), Some("34")),
+            Some(super::WsMouseTarget::Hwnd {
+                hwnd: 0x0002_0001,
+                x: 12,
+                y: 34,
+            })
+        );
+    }
+
+    #[cfg(feature = "sdl2")]
+    #[test]
+    fn ws_mouse_event_maps_hwnd_targets_to_hwnd_backend_events() {
+        assert_eq!(
+            super::ws_mouse_event(
+                "down",
+                super::WsMouseTarget::Hwnd {
+                    hwnd: 0x0002_0001,
+                    x: 12,
+                    y: 34,
+                },
+            ),
+            super::BackendEvent::MouseButtonDownHwnd {
+                hwnd: 0x0002_0001,
+                x: 12,
+                y: 34,
+            }
+        );
     }
 }

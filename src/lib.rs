@@ -25,12 +25,15 @@ use crate::guest_path::GuestPath;
 const HEADLESS_INSNS_PER_MS: u64 = 1000;
 const STATE_CHECK_INSNS: u64 = 1_024;
 const FRAME_DEADLINE_CHECK_INSNS: u64 = 4_096;
+const LIVE_CPU_SERVICE_CHECK_INSNS: u64 = 1_000_000;
+const LIVE_HLE_SERVICE_CHECK_CALLS: u32 = 32;
 #[cfg(not(target_arch = "wasm32"))]
 const LIVE_WAIT_SLEEP_MS: u64 = 8;
 const DEFAULT_FRONTEND_FPS: u32 = 60;
 const DEFAULT_SCREEN_WIDTH: u32 = 800;
 const DEFAULT_SCREEN_HEIGHT: u32 = 600;
-pub const DEFAULT_FRAME_TIMEOUT_MS: u32 = 1_000;
+pub const DEFAULT_RUN_TIMEOUT_MS: u32 = 500;
+const DEFAULT_SCHEDULER_TICK_MS: u64 = 17;
 
 #[cfg(target_arch = "wasm32")]
 unsafe extern "C" {
@@ -237,7 +240,7 @@ fn path_as_guest_path(path: &Path) -> Option<String> {
 
 #[cfg(feature = "sdl2")]
 use backend::SdlBackend;
-use backend::{Backend, BackendEvent, HeadlessBackend};
+use backend::{Backend, BackendEvent, HeadlessBackend, SurfaceUpdate};
 use cpu::{Cpu, Reg, StepOutcome};
 #[cfg(test)]
 use hle::MessageFilter;
@@ -402,11 +405,18 @@ pub enum StopReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameOutcome {
-    Presented,
-    Waiting,
-    TimedOut,
+pub enum RunOutcome {
+    AsyncIo,
+    Waiting { next_wake_ms: Option<u32> },
+    Timeout,
     Stopped(StopReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunWaitSummary {
+    pub all_waiting: bool,
+    pub has_async_io: bool,
+    pub next_wake_ms: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -547,7 +557,9 @@ pub struct Emulator {
     pub recorder: Option<JournalRecorder>,
     pub guest_time_ms: u64,
     pub present_generation: u64,
+    snapshot_presented_generation: u64,
     scheduler_frame: u64,
+    scheduler_tick_ms: u64,
     pub hle_tasks: Vec<HleTask>,
     current_hle_task: usize,
     ui_clock_start_ms: Option<u64>,
@@ -586,7 +598,9 @@ impl Emulator {
             recorder: None,
             guest_time_ms: 0,
             present_generation: 0,
+            snapshot_presented_generation: 0,
             scheduler_frame: 0,
+            scheduler_tick_ms: DEFAULT_SCHEDULER_TICK_MS,
             hle_tasks: vec![HleTask::new(1, Cpu::new())],
             current_hle_task: 0,
             ui_clock_start_ms: None,
@@ -621,7 +635,9 @@ impl Emulator {
             self.eip_history = EipHistory::from_env();
         }
         self.present_generation = 0;
+        self.snapshot_presented_generation = 0;
         self.scheduler_frame = 0;
+        self.scheduler_tick_ms = DEFAULT_SCHEDULER_TICK_MS;
         self.ui_clock_start_ms = None;
         self.memory.configure_write_watch_from_env()?;
         self.backend = create_backend(cfg.frontend, cfg.sdl_ws.as_deref())?;
@@ -905,7 +921,7 @@ impl Emulator {
         self.memory.write_u32(teb_base + 0x30, peb_base)?;
         self.memory.write_u8(peb_base + 0x02, 0)?;
         self.cpu.set_segment_base(4, teb_base);
-        self.cpu.eflags = cpu::FLAG_IF | 0x2;
+        self.cpu.set_eflags(cpu::FLAG_IF | 0x2);
         let dll_entries = self.hle.dll_process_attach_entries();
         if !dll_entries.is_empty() {
             let chain_esp = stack_top.wrapping_sub((dll_entries.len() as u32) * 16);
@@ -934,17 +950,21 @@ impl Emulator {
     pub fn run(&mut self) -> Result<StopReason> {
         if self.backend.uses_wall_clock() {
             loop {
-                match self.run_one_frame(DEFAULT_FRAME_TIMEOUT_MS)? {
-                    FrameOutcome::Stopped(reason) => return Ok(reason),
-                    FrameOutcome::Waiting => {
+                match self.run_until_yield(DEFAULT_RUN_TIMEOUT_MS)? {
+                    RunOutcome::Stopped(reason) => return Ok(reason),
+                    RunOutcome::Waiting { .. } => {
                         #[cfg(not(target_arch = "wasm32"))]
                         std::thread::sleep(Duration::from_millis(LIVE_WAIT_SLEEP_MS));
                     }
-                    FrameOutcome::TimedOut => {
+                    RunOutcome::AsyncIo => {
+                        return Err(Error::Hle(
+                            "native run loop cannot complete async VFS I/O".to_string(),
+                        ));
+                    }
+                    RunOutcome::Timeout => {
                         #[cfg(not(target_arch = "wasm32"))]
                         std::thread::sleep(Duration::from_millis(1));
                     }
-                    FrameOutcome::Presented => {}
                 }
             }
         }
@@ -963,7 +983,23 @@ impl Emulator {
                     continue;
                 }
             }
-            if let Some(reason) = self.run_one_instruction()? {
+            let reason = if self.plain_cpu_batch_enabled() && !self.hle.contains_addr(self.cpu.eip)
+            {
+                let next_guest_ms = self
+                    .insns
+                    .saturating_div(HEADLESS_INSNS_PER_MS)
+                    .saturating_add(1)
+                    .saturating_mul(HEADLESS_INSNS_PER_MS);
+                let end = next_guest_ms.min(self.max_insns);
+                if end > self.insns {
+                    self.run_plain_cpu_batch(end)?
+                } else {
+                    self.run_one_instruction()?
+                }
+            } else {
+                self.run_one_instruction()?
+            };
+            if let Some(reason) = reason {
                 return Ok(reason);
             }
         }
@@ -1004,76 +1040,173 @@ impl Emulator {
         Ok(None)
     }
 
-    pub fn run_one_frame(&mut self, timeout_ms: u32) -> Result<FrameOutcome> {
+    pub fn run_until_yield(&mut self, timeout_ms: u32) -> Result<RunOutcome> {
         if let Some(reason) = self.stopped {
-            return Ok(FrameOutcome::Stopped(reason));
+            return Ok(RunOutcome::Stopped(reason));
         }
 
-        let frame_start_host_ms = host_time_ms();
-        let hard_deadline_host_ms = frame_start_host_ms.saturating_add(timeout_ms as u64);
+        let slice_start_host_ms = host_time_ms();
+        let hard_deadline_host_ms = slice_start_host_ms.saturating_add(timeout_ms as u64);
         self.begin_scheduler_frame();
         self.hle.begin_frame();
+        let mut next_scheduler_tick_host_ms =
+            slice_start_host_ms.saturating_add(self.scheduler_tick_ms.max(1));
         self.begin_frontend_frame()?;
-        let start_present = self.present_generation;
         if let Some(reason) = self.stopped {
-            hle::flush_gdi_present_if_pending(self)?;
-            return Ok(FrameOutcome::Stopped(reason));
+            self.present_if_pending()?;
+            return Ok(RunOutcome::Stopped(reason));
+        }
+        self.present_if_pending()?;
+        if self.async_vfs_pending() {
+            return Ok(RunOutcome::AsyncIo);
         }
         if let Some(outcome) = self.yield_if_no_task_runnable()? {
             return Ok(outcome);
         }
 
-        let mut next_check_insns = self.insns.saturating_add(FRAME_DEADLINE_CHECK_INSNS);
+        let mut next_check_insns = self.insns.saturating_add(LIVE_CPU_SERVICE_CHECK_INSNS);
+        let mut hle_calls_since_service = 0u32;
 
         loop {
             self.maybe_print_state(false);
-            if let Some(reason) = self.run_one_instruction()? {
-                hle::flush_gdi_present_if_pending(self)?;
-                return Ok(FrameOutcome::Stopped(reason));
+            let is_hle_dispatch = self.hle.contains_addr(self.cpu.eip);
+            let reason = if self.plain_cpu_batch_enabled()
+                && !is_hle_dispatch
+                && self.insns < next_check_insns
+                && self.insns < self.max_insns
+            {
+                self.run_plain_cpu_batch(next_check_insns.min(self.max_insns))?
+            } else {
+                self.run_one_instruction()?
+            };
+            if let Some(reason) = reason {
+                self.present_if_pending()?;
+                return Ok(RunOutcome::Stopped(reason));
             }
-            if self.present_generation != start_present {
-                return Ok(FrameOutcome::Presented);
+            if is_hle_dispatch {
+                hle_calls_since_service = hle_calls_since_service.saturating_add(1);
+            }
+            self.present_if_pending()?;
+            if self.async_vfs_pending() {
+                return Ok(RunOutcome::AsyncIo);
             }
             if let Some(outcome) = self.yield_if_no_task_runnable()? {
                 return Ok(outcome);
             }
             if self.hle.take_cooperative_idle() {
-                if hle::flush_gdi_present_if_pending(self)? {
-                    return Ok(FrameOutcome::Presented);
-                }
-                return Ok(FrameOutcome::Waiting);
+                self.present_if_pending()?;
+                return Ok(RunOutcome::Waiting {
+                    next_wake_ms: self.idle_next_wake_ms(),
+                });
             }
-            if self.insns >= next_check_insns {
+            if self.insns >= next_check_insns
+                || hle_calls_since_service >= LIVE_HLE_SERVICE_CHECK_CALLS
+            {
+                let now_ms = host_time_ms();
+                self.advance_scheduler_frame_for_host_time(
+                    now_ms,
+                    &mut next_scheduler_tick_host_ms,
+                );
+                hle_calls_since_service = 0;
                 self.service_guest()?;
                 if let Some(reason) = self.stopped {
-                    hle::flush_gdi_present_if_pending(self)?;
-                    return Ok(FrameOutcome::Stopped(reason));
+                    self.present_if_pending()?;
+                    return Ok(RunOutcome::Stopped(reason));
                 }
-                if self.present_generation != start_present {
-                    return Ok(FrameOutcome::Presented);
+                self.present_if_pending()?;
+                if self.async_vfs_pending() {
+                    return Ok(RunOutcome::AsyncIo);
                 }
                 if let Some(outcome) = self.yield_if_no_task_runnable()? {
                     return Ok(outcome);
                 }
-                if host_time_ms() >= hard_deadline_host_ms {
-                    if hle::flush_gdi_present_if_pending(self)? {
-                        return Ok(FrameOutcome::Presented);
-                    }
-                    return Ok(FrameOutcome::TimedOut);
+                if now_ms >= hard_deadline_host_ms {
+                    self.present_if_pending()?;
+                    return Ok(RunOutcome::Timeout);
                 }
-                next_check_insns = self.insns.saturating_add(FRAME_DEADLINE_CHECK_INSNS);
+                next_check_insns = self.insns.saturating_add(LIVE_CPU_SERVICE_CHECK_INSNS);
             }
         }
     }
 
-    fn yield_if_no_task_runnable(&mut self) -> Result<Option<FrameOutcome>> {
+    fn yield_if_no_task_runnable(&mut self) -> Result<Option<RunOutcome>> {
         if !self.current_hle_task_waiting() || self.select_ready_hle_task() {
             return Ok(None);
         }
-        if hle::flush_gdi_present_if_pending(self)? {
-            return Ok(Some(FrameOutcome::Presented));
+        hle::flush_gdi_present_if_pending(self)?;
+        let summary = self.wait_summary();
+        if summary.has_async_io {
+            return Ok(Some(RunOutcome::AsyncIo));
         }
-        Ok(Some(FrameOutcome::Waiting))
+        if !summary.all_waiting {
+            self.wake_hle_tasks()?;
+            if self.select_ready_hle_task() || !self.current_hle_task_waiting() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(RunOutcome::Waiting {
+            next_wake_ms: summary.next_wake_ms,
+        }))
+    }
+
+    fn present_if_pending(&mut self) -> Result<()> {
+        hle::flush_gdi_present_if_pending(self)?;
+        if self.snapshot_presentation_pending() {
+            self.present_snapshot_if_supported()?;
+        }
+        Ok(())
+    }
+
+    fn snapshot_presentation_pending(&self) -> bool {
+        self.backend.uses_snapshot_presentation()
+            && hle::presentation_generation(self) != self.snapshot_presented_generation
+    }
+
+    fn present_snapshot_if_supported(&mut self) -> Result<()> {
+        if !self.backend.uses_snapshot_presentation() {
+            return Ok(());
+        }
+        let snapshot = hle::presentation_snapshot(self);
+        let visible_surfaces = snapshot
+            .windows
+            .iter()
+            .filter(|window| window.parent == 0 && window.visible && window.client_surface != 0)
+            .map(|window| window.client_surface)
+            .collect::<std::collections::HashSet<_>>();
+        let mut updates = Vec::new();
+        for surface in &snapshot.surfaces {
+            if !visible_surfaces.contains(&surface.handle) {
+                continue;
+            }
+            for rect in &surface.dirty_rects {
+                let width = rect.right.saturating_sub(rect.left).max(0) as u32;
+                let height = rect.bottom.saturating_sub(rect.top).max(0) as u32;
+                if width == 0 || height == 0 {
+                    continue;
+                }
+                let mut rgba = Vec::new();
+                hle::surface_rgba_rect(
+                    self,
+                    surface.handle,
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
+                    &mut rgba,
+                )?;
+                updates.push(SurfaceUpdate {
+                    surface: surface.handle,
+                    rect: *rect,
+                    width,
+                    height,
+                    rgba,
+                });
+            }
+        }
+        self.backend.present_snapshot(&snapshot, &updates)?;
+        hle::ack_present(self, snapshot.generation);
+        self.snapshot_presented_generation = snapshot.generation;
+        Ok(())
     }
 
     fn handle_headless_wait(&mut self) -> Result<Option<StopReason>> {
@@ -1105,11 +1238,82 @@ impl Emulator {
     fn next_headless_wakeup_ms(&self) -> Option<u64> {
         [
             self.hle.next_message_timer_ms(),
+            self.hle.next_mm_timer_ms(),
             self.journal.next_wakeup_ms(),
         ]
         .into_iter()
         .flatten()
         .min()
+    }
+
+    pub fn wait_summary(&self) -> RunWaitSummary {
+        let mut all_waiting = !self.hle_tasks.is_empty();
+        let mut has_async_io = self.async_vfs_pending();
+        let mut next_wake_at_ms: Option<u64> = None;
+
+        for task in &self.hle_tasks {
+            match task.wait {
+                HleWaitState::Ready => {
+                    all_waiting = false;
+                }
+                HleWaitState::Message { filter, .. } => {
+                    if self.hle.has_matching_message(filter) {
+                        all_waiting = false;
+                    } else {
+                        next_wake_at_ms =
+                            min_optional(next_wake_at_ms, self.hle.next_message_timer_ms());
+                        next_wake_at_ms =
+                            min_optional(next_wake_at_ms, self.hle.next_mm_timer_ms());
+                        next_wake_at_ms =
+                            min_optional(next_wake_at_ms, self.journal.next_wakeup_ms());
+                    }
+                }
+                HleWaitState::VfsRead { request_id, .. }
+                | HleWaitState::VfsWrite { request_id, .. } => {
+                    if self.hle.has_completed_vfs_request(request_id) {
+                        all_waiting = false;
+                    } else {
+                        has_async_io = true;
+                    }
+                }
+                HleWaitState::Timeout {
+                    until_ms,
+                    not_before_frame,
+                    ..
+                } => {
+                    if self.guest_time_ms >= until_ms && self.scheduler_frame >= not_before_frame {
+                        all_waiting = false;
+                    } else if self.guest_time_ms >= until_ms {
+                        next_wake_at_ms = min_optional(next_wake_at_ms, Some(self.guest_time_ms));
+                    } else {
+                        next_wake_at_ms = min_optional(next_wake_at_ms, Some(until_ms));
+                    }
+                }
+            }
+        }
+
+        RunWaitSummary {
+            all_waiting,
+            has_async_io,
+            next_wake_ms: next_wake_at_ms
+                .map(|wake| wake.saturating_sub(self.guest_time_ms).min(u32::MAX as u64) as u32),
+        }
+    }
+
+    fn idle_next_wake_ms(&self) -> Option<u32> {
+        [
+            self.hle.next_message_timer_ms(),
+            self.hle.next_mm_timer_ms(),
+            self.journal.next_wakeup_ms(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|wake| wake.saturating_sub(self.guest_time_ms).min(u32::MAX as u64) as u32)
+    }
+
+    fn async_vfs_pending(&self) -> bool {
+        self.hle.pending_vfs_request_id() != 0
     }
 
     pub fn refresh_guest_time(&mut self) {
@@ -1124,6 +1328,14 @@ impl Emulator {
 
     pub fn set_frontend_timing(&mut self, fps: u32, microseconds_per_frame: u64) {
         self.hle.set_frontend_timing(fps, microseconds_per_frame);
+        let tick_us = if microseconds_per_frame != 0 {
+            microseconds_per_frame
+        } else if fps != 0 {
+            1_000_000u64.saturating_add((fps / 2) as u64) / fps as u64
+        } else {
+            DEFAULT_SCHEDULER_TICK_MS * 1_000
+        };
+        self.scheduler_tick_ms = tick_us.saturating_add(999).saturating_div(1_000).max(1);
     }
 
     pub(crate) fn delay_target(&mut self, delay_ms: u32) -> hle::HleDelayTarget {
@@ -1159,6 +1371,15 @@ impl Emulator {
         self.scheduler_frame = self.scheduler_frame.wrapping_add(1);
         if self.scheduler_frame == 0 {
             self.scheduler_frame = 1;
+        }
+    }
+
+    fn advance_scheduler_frame_for_host_time(&mut self, now_ms: u64, next_tick_ms: &mut u64) {
+        let tick_ms = self.scheduler_tick_ms.max(1);
+        while now_ms >= *next_tick_ms {
+            self.begin_scheduler_frame();
+            self.hle.begin_frame();
+            *next_tick_ms = next_tick_ms.saturating_add(tick_ms);
         }
     }
 
@@ -1386,6 +1607,63 @@ impl Emulator {
         self.run_one_instruction_inner(None)
     }
 
+    #[inline(always)]
+    fn plain_cpu_batch_enabled(&self) -> bool {
+        !cfg!(debug_assertions)
+            && self.breakpoints.is_empty()
+            && !self.trace
+            && !self.memory.write_watch_enabled()
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn run_plain_cpu_batch(&mut self, end: u64) -> Result<Option<StopReason>> {
+        while self.insns < end {
+            if self.hle.contains_addr(self.cpu.eip) {
+                return Ok(None);
+            }
+            let eip = self.cpu.eip;
+            let outcome = self
+                .cpu
+                .step(&mut self.memory)
+                .map_err(|err| self.cpu_execution_error(eip, err))?;
+            match outcome {
+                StepOutcome::Continue => self.insns += 1,
+                StepOutcome::JumpedToHle => {
+                    self.insns += 1;
+                    return Ok(None);
+                }
+                StepOutcome::Halted => {
+                    self.stopped = Some(StopReason::CpuHalted);
+                    return Ok(Some(StopReason::CpuHalted));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(debug_assertions)]
+    fn run_plain_cpu_batch(&mut self, _: u64) -> Result<Option<StopReason>> {
+        unreachable!("plain CPU batching is release-only")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cpu_execution_error(&self, eip: u32, err: Error) -> Error {
+        Error::Cpu(format!(
+            "{err} while executing eip={eip:08x} insns={} eax={:08x} ecx={:08x} edx={:08x} ebx={:08x} esp={:08x} ebp={:08x} esi={:08x} edi={:08x}{}",
+            self.insns,
+            self.cpu.reg(cpu::Reg::Eax),
+            self.cpu.reg(cpu::Reg::Ecx),
+            self.cpu.reg(cpu::Reg::Edx),
+            self.cpu.reg(cpu::Reg::Ebx),
+            self.cpu.reg(cpu::Reg::Esp),
+            self.cpu.reg(cpu::Reg::Ebp),
+            self.cpu.reg(cpu::Reg::Esi),
+            self.cpu.reg(cpu::Reg::Edi),
+            self.eip_history_suffix(),
+        ))
+    }
+
     fn run_one_instruction_inner(&mut self, max_insns: Option<u64>) -> Result<Option<StopReason>> {
         if let Some(reason) = self.stopped {
             return Ok(Some(reason));
@@ -1453,21 +1731,7 @@ impl Emulator {
         }
         let step_outcome = match step_result {
             Ok(outcome) => outcome,
-            Err(err) => {
-                return Err(Error::Cpu(format!(
-                    "{err} while executing eip={eip:08x} insns={} eax={:08x} ecx={:08x} edx={:08x} ebx={:08x} esp={:08x} ebp={:08x} esi={:08x} edi={:08x}{}",
-                    self.insns,
-                    self.cpu.reg(cpu::Reg::Eax),
-                    self.cpu.reg(cpu::Reg::Ecx),
-                    self.cpu.reg(cpu::Reg::Edx),
-                    self.cpu.reg(cpu::Reg::Ebx),
-                    self.cpu.reg(cpu::Reg::Esp),
-                    self.cpu.reg(cpu::Reg::Ebp),
-                    self.cpu.reg(cpu::Reg::Esi),
-                    self.cpu.reg(cpu::Reg::Edi),
-                    self.eip_history_suffix(),
-                )));
-            }
+            Err(err) => return Err(self.cpu_execution_error(eip, err)),
         };
         match step_outcome {
             StepOutcome::Continue => {
@@ -1560,10 +1824,80 @@ impl Emulator {
             emu.run()?
         };
         if let Some(path) = &cfg.screenshot {
-            hle::flush_gdi_present_if_pending(&mut emu)?;
-            emu.backend.write_png(path)?;
+            let png = emu.screenshot_png()?;
+            fs::write(path, png)?;
         }
         Ok((stop, emu))
+    }
+
+    pub fn screenshot_png(&mut self) -> Result<Vec<u8>> {
+        hle::flush_gdi_present_if_pending(self)?;
+        if let Some((surface, width, height)) = self.presentation_screenshot_surface() {
+            let mut rgba = Vec::new();
+            hle::surface_rgba_rect(
+                self,
+                surface,
+                0,
+                0,
+                width.min(i32::MAX as u32) as i32,
+                height.min(i32::MAX as u32) as i32,
+                &mut rgba,
+            )?;
+            return png::encode_rgba_png(width, height, &rgba);
+        }
+        Err(Error::Hle(
+            "screenshot requested before any visible guest client surface exists".to_string(),
+        ))
+    }
+
+    pub(crate) fn presentation_screenshot_surface(&self) -> Option<(u32, u32, u32)> {
+        let snapshot = hle::presentation_snapshot(self);
+        let surfaces = snapshot
+            .surfaces
+            .iter()
+            .map(|surface| (surface.handle, surface))
+            .collect::<std::collections::HashMap<_, _>>();
+        let candidates = snapshot
+            .windows
+            .iter()
+            .filter(|window| window.parent == 0 && window.visible && window.client_surface != 0)
+            .filter_map(|window| {
+                let surface = surfaces.get(&window.client_surface)?;
+                Some((window, *surface))
+            })
+            .collect::<Vec<_>>();
+
+        let selected = candidates
+            .iter()
+            .filter(|(window, _)| window.ddraw_owned)
+            .max_by_key(|(window, _)| {
+                (
+                    u32::from(window.hwnd == snapshot.active_hwnd),
+                    window.z,
+                    window.hwnd,
+                )
+            })
+            .or_else(|| {
+                (snapshot.focus_hwnd != 0).then(|| {
+                    candidates
+                        .iter()
+                        .find(|(window, _)| window.hwnd == snapshot.active_hwnd)
+                })?
+            })
+            .or_else(|| {
+                candidates.iter().max_by_key(|(window, surface)| {
+                    (
+                        surface.width.saturating_mul(surface.height),
+                        window.z,
+                        window.hwnd,
+                    )
+                })
+            })?;
+        Some((
+            selected.1.handle,
+            selected.1.width.max(1),
+            selected.1.height.max(1),
+        ))
     }
 
     pub fn should_trace(&self) -> bool {
@@ -1816,6 +2150,21 @@ impl Emulator {
                 BackendEvent::MouseRightButtonUp { x, y } if window_ready => {
                     self.hle.post_mouse_right_button_up(*x, *y);
                 }
+                BackendEvent::MouseMoveHwnd { hwnd, x, y } if window_ready => {
+                    self.hle.post_mouse_move_client(*hwnd, *x, *y);
+                }
+                BackendEvent::MouseButtonDownHwnd { hwnd, x, y } if window_ready => {
+                    self.hle.post_mouse_button_down_client(*hwnd, *x, *y);
+                }
+                BackendEvent::MouseButtonUpHwnd { hwnd, x, y } if window_ready => {
+                    self.hle.post_mouse_button_up_client(*hwnd, *x, *y);
+                }
+                BackendEvent::MouseRightButtonDownHwnd { hwnd, x, y } if window_ready => {
+                    self.hle.post_mouse_right_button_down_client(*hwnd, *x, *y);
+                }
+                BackendEvent::MouseRightButtonUpHwnd { hwnd, x, y } if window_ready => {
+                    self.hle.post_mouse_right_button_up_client(*hwnd, *x, *y);
+                }
                 BackendEvent::KeyDown { vk } if window_ready => {
                     self.record_input(JournalEvent::KeyDown { vk: *vk })?;
                     self.hle.post_key_down(*vk);
@@ -1900,6 +2249,15 @@ fn create_backend(frontend: FrontendKind, sdl_ws: Option<&str>) -> Result<Box<dy
     }
 }
 
+fn min_optional(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 #[cfg(feature = "sdl2")]
 fn create_sdl2_backend(ws_addr: Option<&str>) -> Result<Box<dyn Backend>> {
     Ok(Box::new(SdlBackend::new(
@@ -1924,6 +2282,40 @@ mod tests {
     const TEST_MSG: u32 = TEST_STACK + 0x100;
     const TEST_RET: u32 = 0x0040_0000;
 
+    struct SnapshotTestBackend;
+
+    impl SnapshotTestBackend {
+        fn new() -> Self {
+            Self
+        }
+    }
+
+    impl Backend for SnapshotTestBackend {
+        fn width(&self) -> u32 {
+            1
+        }
+
+        fn height(&self) -> u32 {
+            1
+        }
+
+        fn uses_snapshot_presentation(&self) -> bool {
+            true
+        }
+
+        fn present_snapshot(
+            &mut self,
+            _snapshot: &hle::PresentationSnapshot,
+            _updates: &[SurfaceUpdate],
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn write_png(&self, _path: &Path) -> Result<()> {
+            Err(Error::Hle("snapshot test backend has no PNG".to_string()))
+        }
+    }
+
     fn setup_get_message(emu: &mut Emulator) {
         emu.memory
             .map(TEST_STACK, 0x2000, PagePerm::READ | PagePerm::WRITE)
@@ -1935,6 +2327,270 @@ mod tests {
         emu.memory.write_u32(TEST_STACK + 12, 0).unwrap();
         emu.memory.write_u32(TEST_STACK + 16, 0).unwrap();
         emu.cpu.eip = emu.hle.resolve_import("user32.dll", "GetMessageA");
+    }
+
+    #[test]
+    fn snapshot_generation_is_presented_during_live_scheduler_slice() {
+        let mut emu = Emulator::new();
+        emu.backend = Box::new(SnapshotTestBackend::new());
+        emu.hle_tasks[0].wait = HleWaitState::Message {
+            out: 0,
+            filter: MessageFilter::new(0, 0, 0),
+        };
+        emu.hle.mark_hle_windows_dirty();
+        let generation = hle::presentation_generation(&emu);
+
+        let outcome = emu.run_until_yield(0).unwrap();
+
+        assert_eq!(outcome, RunOutcome::Waiting { next_wake_ms: None });
+        assert_eq!(emu.snapshot_presented_generation, generation);
+    }
+
+    #[test]
+    fn run_until_yield_reports_async_vfs_wait() {
+        let mut emu = Emulator::new();
+        emu.hle_tasks[0].wait = HleWaitState::VfsRead {
+            request_id: 7,
+            buf: 0x2000,
+            read_out: 0,
+            ret_transferred: false,
+            ret_item_size: 0,
+            fail_value: 0,
+            arg_bytes: 20,
+        };
+
+        let outcome = emu.run_until_yield(0).unwrap();
+
+        assert_eq!(outcome, RunOutcome::AsyncIo);
+    }
+
+    #[test]
+    fn completed_async_vfs_read_resumes_waiting_task() {
+        let mut emu = Emulator::new();
+        const BUF: u32 = TEST_STACK + 0x100;
+        emu.memory
+            .map(TEST_STACK, 0x2000, PagePerm::READ | PagePerm::WRITE)
+            .unwrap();
+        emu.cpu.set_reg(Reg::Esp, TEST_STACK);
+        emu.memory.write_u32(TEST_STACK, TEST_RET).unwrap();
+        emu.hle_tasks[0].cpu = emu.cpu.clone();
+        emu.hle_tasks[0].wait = HleWaitState::VfsRead {
+            request_id: 11,
+            buf: BUF,
+            read_out: TEST_STACK + 4,
+            ret_transferred: true,
+            ret_item_size: 0,
+            fail_value: u32::MAX,
+            arg_bytes: 20,
+        };
+        emu.hle
+            .push_completed_vfs_request_for_test(11, 0, 3, vec![1, 2, 3]);
+
+        emu.wake_hle_tasks().unwrap();
+
+        assert!(emu.hle_tasks[0].wait.is_ready());
+        assert_eq!(emu.cpu.eip, TEST_RET);
+        assert_eq!(emu.cpu.reg(Reg::Esp), TEST_STACK + 24);
+        assert_eq!(emu.cpu.reg(Reg::Eax), 3);
+        assert_eq!(emu.memory.read_u32(TEST_STACK + 4).unwrap(), 3);
+        assert_eq!(emu.memory.read_bytes(BUF, 3).unwrap(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn wait_summary_reports_timeout_next_wake() {
+        let mut emu = Emulator::new();
+        emu.guest_time_ms = 100;
+        emu.hle_tasks[0].wait = HleWaitState::Timeout {
+            until_ms: 140,
+            not_before_frame: 0,
+            ret_value: 0,
+            arg_bytes: 0,
+        };
+
+        assert_eq!(
+            emu.wait_summary(),
+            RunWaitSummary {
+                all_waiting: true,
+                has_async_io: false,
+                next_wake_ms: Some(40),
+            }
+        );
+    }
+
+    #[test]
+    fn run_until_yield_reports_waiting_with_next_wake() {
+        let mut emu = Emulator::new();
+        emu.hle_tasks[0].wait = HleWaitState::Timeout {
+            until_ms: 25,
+            not_before_frame: 0,
+            ret_value: 0,
+            arg_bytes: 0,
+        };
+
+        let outcome = emu.run_until_yield(0).unwrap();
+
+        assert_eq!(
+            outcome,
+            RunOutcome::Waiting {
+                next_wake_ms: Some(25)
+            }
+        );
+    }
+
+    #[test]
+    fn scheduler_frame_advances_inside_long_run_slice() {
+        let mut emu = Emulator::new();
+        emu.set_frontend_timing(100, 10_000);
+        emu.begin_scheduler_frame();
+        emu.hle.begin_frame();
+        let mut next_tick_ms = 10;
+
+        emu.advance_scheduler_frame_for_host_time(35, &mut next_tick_ms);
+
+        assert_eq!(emu.current_scheduler_frame(), 4);
+        assert_eq!(next_tick_ms, 40);
+    }
+
+    #[test]
+    fn wait_summary_reports_indefinite_message_wait() {
+        let mut emu = Emulator::new();
+        emu.hle_tasks[0].wait = HleWaitState::Message {
+            out: 0,
+            filter: MessageFilter::new(0, 0, 0),
+        };
+
+        assert_eq!(
+            emu.wait_summary(),
+            RunWaitSummary {
+                all_waiting: true,
+                has_async_io: false,
+                next_wake_ms: None,
+            }
+        );
+    }
+
+    #[test]
+    fn busy_guest_returns_timeout_yield() {
+        let mut emu = Emulator::new();
+        const CODE: u32 = 0x0040_0000;
+        emu.memory
+            .map(
+                CODE,
+                0x1000,
+                PagePerm::READ | PagePerm::WRITE | PagePerm::EXEC,
+            )
+            .unwrap();
+        emu.memory.write_bytes(CODE, &[0xeb, 0xfe]).unwrap();
+        emu.cpu.eip = CODE;
+
+        let outcome = emu.run_until_yield(0).unwrap();
+
+        assert_eq!(outcome, RunOutcome::Timeout);
+        assert!(emu.insns >= LIVE_CPU_SERVICE_CHECK_INSNS);
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_headless_batch_stops_exactly_at_instruction_limit() {
+        let mut emu = Emulator::new();
+        const CODE: u32 = 0x0040_0000;
+        emu.memory
+            .map(
+                CODE,
+                0x1000,
+                PagePerm::READ | PagePerm::WRITE | PagePerm::EXEC,
+            )
+            .unwrap();
+        emu.memory.write_bytes(CODE, &[0xeb, 0xfe]).unwrap();
+        emu.cpu.eip = CODE;
+        emu.max_insns = 2_500;
+
+        assert_eq!(emu.run().unwrap(), StopReason::MaxInstructions);
+        assert_eq!(emu.insns, 2_500);
+        assert_eq!(emu.guest_time_ms, 2);
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_live_batch_stops_exactly_at_instruction_limit() {
+        let mut emu = Emulator::new();
+        const CODE: u32 = 0x0040_0000;
+        emu.memory
+            .map(
+                CODE,
+                0x1000,
+                PagePerm::READ | PagePerm::WRITE | PagePerm::EXEC,
+            )
+            .unwrap();
+        emu.memory.write_bytes(CODE, &[0xeb, 0xfe]).unwrap();
+        emu.cpu.eip = CODE;
+        emu.max_insns = 2_500;
+
+        assert_eq!(
+            emu.run_until_yield(0).unwrap(),
+            RunOutcome::Stopped(StopReason::MaxInstructions)
+        );
+        assert_eq!(emu.insns, 2_500);
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_headless_batch_exits_at_hle_border() {
+        let mut emu = Emulator::new();
+        const CODE: u32 = 0x0040_0000;
+        const STACK: u32 = 0x0041_0000;
+        emu.memory
+            .map(
+                CODE,
+                0x1000,
+                PagePerm::READ | PagePerm::WRITE | PagePerm::EXEC,
+            )
+            .unwrap();
+        emu.memory
+            .map(STACK, 0x1000, PagePerm::READ | PagePerm::WRITE)
+            .unwrap();
+        let get_tick_count = emu.hle.resolve_import("kernel32.dll", "GetTickCount");
+        let mut code = vec![0xb8]; // MOV EAX, GetTickCount; CALL EAX; HLT.
+        code.extend_from_slice(&get_tick_count.to_le_bytes());
+        code.extend_from_slice(&[0xff, 0xd0, 0xf4]);
+        emu.memory.write_bytes(CODE, &code).unwrap();
+        emu.cpu.eip = CODE;
+        emu.cpu.set_reg(Reg::Esp, STACK + 0x800);
+
+        assert_eq!(emu.run().unwrap(), StopReason::CpuHalted);
+        assert_eq!(emu.cpu.reg(Reg::Eax), 0);
+        assert_eq!(emu.cpu.reg(Reg::Esp), STACK + 0x800);
+        assert_eq!(emu.insns, 3);
+    }
+
+    #[test]
+    fn hle_busy_loop_checks_timeout_before_cpu_instruction_deadline() {
+        let mut emu = Emulator::new();
+        emu.memory
+            .map(TEST_STACK, 0x2000, PagePerm::READ | PagePerm::WRITE)
+            .unwrap();
+        let get_tick_count = emu.hle.resolve_import("kernel32.dll", "GetTickCount");
+        for i in 0..(LIVE_HLE_SERVICE_CHECK_CALLS + 4) {
+            emu.memory
+                .write_u32(TEST_STACK + i * 4, get_tick_count)
+                .unwrap();
+        }
+        emu.cpu.set_reg(Reg::Esp, TEST_STACK);
+        emu.cpu.eip = get_tick_count;
+
+        let outcome = emu.run_until_yield(0).unwrap();
+
+        assert_eq!(outcome, RunOutcome::Timeout);
+        assert!(emu.insns < LIVE_CPU_SERVICE_CHECK_INSNS);
+    }
+
+    #[test]
+    fn screenshot_without_client_surface_fails_instead_of_using_backend_framebuffer() {
+        let mut emu = Emulator::new();
+
+        let err = emu.screenshot_png().unwrap_err().to_string();
+
+        assert!(err.contains("before any visible guest client surface"));
     }
 
     #[test]

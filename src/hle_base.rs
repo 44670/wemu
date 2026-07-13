@@ -16,6 +16,7 @@ use crate::{write_registers, Emulator, Error, Result, StopReason};
 
 const MICROSECONDS_PER_MILLISECOND: u64 = 1_000;
 const MICROSECONDS_PER_SECOND: u64 = 1_000_000;
+const MILLISECONDS_PER_SECOND: u64 = 1_000;
 const HLE_BASE: u32 = 0x7000_0000;
 const HLE_STRIDE: u32 = 0x10;
 const MODULE_BASE: u32 = 0x0010_0000;
@@ -227,16 +228,20 @@ impl HleDelayTarget {
     }
 }
 
-fn rounded_live_frame_count(delay_ms: u32, frame_us: u64) -> u64 {
+fn floor_live_frame_count(delay_ms: u32, fps: u32, frame_us: u64) -> u64 {
     debug_assert!(delay_ms != 0);
+    if fps != 0 {
+        return (delay_ms as u128)
+            .saturating_mul(fps as u128)
+            .saturating_div(MILLISECONDS_PER_SECOND as u128)
+            .max(1)
+            .min(u64::MAX as u128) as u64;
+    }
+
     debug_assert!(frame_us != 0);
     let delay_us = (delay_ms as u128).saturating_mul(MICROSECONDS_PER_MILLISECOND as u128);
-    let frame_us = frame_us as u128;
-    let divisor = frame_us.saturating_mul(2);
     delay_us
-        .saturating_mul(2)
-        .saturating_add(frame_us)
-        .saturating_div(divisor)
+        .saturating_div(frame_us as u128)
         .max(1)
         .min(u64::MAX as u128) as u64
 }
@@ -359,8 +364,11 @@ pub struct Hle {
     cursor_x: u32,
     cursor_y: u32,
     next_window_handle: u32,
-    gdi_screen_surface: u32,
-    gdi_present_pending: bool,
+    presentation_generation: u64,
+    guest_surfaces: HashMap<u32, GuestSurface>,
+    surface_locks: HashMap<u32, Option<RectI>>,
+    ddraw_object_owners: HashMap<u32, u32>,
+    ddraw_clipper_hwnds: HashMap<u32, u32>,
     ddraw_vtable: u32,
     ddraw_surface_vtable: u32,
     ddraw_palette_vtable: u32,
@@ -779,6 +787,7 @@ struct HleWindow {
     invalid_rect: Option<WindowRect>,
     erase_pending: bool,
     last_generated_paint_frame: u64,
+    client_surface: u32,
     ddraw_owned: bool,
 }
 
@@ -794,7 +803,6 @@ struct HleMenuItem {
     submenu: u32,
     separator: bool,
     enabled: bool,
-    checked: bool,
 }
 
 #[derive(Clone)]
@@ -812,7 +820,6 @@ struct HleAccelerator {
 #[derive(Clone)]
 struct HlePopupMenu {
     owner: u32,
-    rect: WindowRect,
     items: Vec<HlePopupMenuItem>,
 }
 
@@ -820,11 +827,9 @@ struct HlePopupMenu {
 struct HlePopupMenuItem {
     id: u32,
     submenu: u32,
-    text: String,
     rect: WindowRect,
     separator: bool,
     enabled: bool,
-    checked: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -843,12 +848,12 @@ struct HleScrollState {
     pos: i32,
 }
 
-#[derive(Clone, Copy)]
-struct WindowRect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowRect {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
 }
 
 impl WindowRect {
@@ -1067,6 +1072,8 @@ struct GdiDc {
     bk_mode: u32,
     origin_x: i32,
     origin_y: i32,
+    screen_origin_x: i32,
+    screen_origin_y: i32,
     brush_origin_x: i32,
     brush_origin_y: i32,
     current_x: i32,
@@ -1172,8 +1179,11 @@ impl Hle {
             cursor_x: 0,
             cursor_y: 0,
             next_window_handle: 0x0002_0001,
-            gdi_screen_surface: 0,
-            gdi_present_pending: false,
+            presentation_generation: 0,
+            guest_surfaces: HashMap::new(),
+            surface_locks: HashMap::new(),
+            ddraw_object_owners: HashMap::new(),
+            ddraw_clipper_hwnds: HashMap::new(),
             ddraw_vtable: 0,
             ddraw_surface_vtable: 0,
             ddraw_palette_vtable: 0,
@@ -1240,13 +1250,13 @@ impl Hle {
         let frame_count = if delay_ms == 0 {
             1
         } else {
-            rounded_live_frame_count(delay_ms, frame_us)
+            floor_live_frame_count(delay_ms, self.frontend_fps, frame_us)
         };
-        let rounded_us = (frame_count as u128).saturating_mul(frame_us as u128);
+        let floored_us = (frame_count as u128).saturating_mul(frame_us as u128);
         let effective_ms = if delay_ms == 0 {
             0
         } else {
-            ((rounded_us / MICROSECONDS_PER_MILLISECOND as u128).min(u64::MAX as u128) as u64)
+            ((floored_us / MICROSECONDS_PER_MILLISECOND as u128).min(u64::MAX as u128) as u64)
                 .max(1)
         };
         HleDelayTarget {
@@ -1403,27 +1413,17 @@ impl Hle {
     }
 
     pub fn mark_hle_windows_dirty(&mut self) {
+        if !self.hle_windows_dirty {
+            self.bump_presentation_generation();
+        }
         self.hle_windows_dirty = true;
     }
 
-    fn mark_gdi_present_pending(&mut self) {
-        self.gdi_present_pending = true;
-    }
-
-    fn clear_gdi_present_pending(&mut self) {
-        self.gdi_present_pending = false;
-    }
-
-    fn take_gdi_present_pending(&mut self) -> bool {
-        let pending = self.gdi_present_pending;
-        self.gdi_present_pending = false;
-        pending
-    }
-
-    fn take_hle_windows_dirty(&mut self) -> bool {
-        let dirty = self.hle_windows_dirty;
-        self.hle_windows_dirty = false;
-        dirty
+    fn bump_presentation_generation(&mut self) {
+        self.presentation_generation = self.presentation_generation.wrapping_add(1);
+        if self.presentation_generation == 0 {
+            self.presentation_generation = 1;
+        }
     }
 
     pub fn is_menu_bar_at(&self, x: u32, y: u32) -> bool {
@@ -1660,6 +1660,31 @@ impl Hle {
         self.note_queued_message("input-move", new_message);
     }
 
+    pub fn post_mouse_move_client(&mut self, hwnd: u32, x: u32, y: u32) {
+        const WM_MOUSEMOVE: u32 = 0x0200;
+        let (target, screen_x, screen_y) = self.mouse_target_for_client(hwnd, x, y);
+        self.cursor_x = screen_x;
+        self.cursor_y = screen_y;
+        let new_message = Message {
+            hwnd: target.hwnd,
+            msg: WM_MOUSEMOVE,
+            wparam: 0,
+            lparam: mouse_lparam(target.client_x, target.client_y),
+        };
+        if let Some(last) = self.input_messages.last_mut() {
+            if last.msg != WM_MOUSEMOVE {
+                self.input_messages.push(new_message);
+                self.note_queued_message("input-move-client", new_message);
+                return;
+            }
+            *last = new_message;
+            self.note_queued_message("input-move-client", new_message);
+            return;
+        }
+        self.input_messages.push(new_message);
+        self.note_queued_message("input-move-client", new_message);
+    }
+
     pub fn post_mouse_button_down(&mut self, x: u32, y: u32) {
         const WM_LBUTTONDOWN: u32 = 0x0201;
         const MK_LBUTTON: u32 = 0x0001;
@@ -1678,6 +1703,26 @@ impl Hle {
         };
         self.input_messages.push(message);
         self.note_queued_message("input-down", message);
+    }
+
+    pub fn post_mouse_button_down_client(&mut self, hwnd: u32, x: u32, y: u32) {
+        const WM_LBUTTONDOWN: u32 = 0x0201;
+        const MK_LBUTTON: u32 = 0x0001;
+        let (target, screen_x, screen_y) = self.mouse_target_for_client(hwnd, x, y);
+        self.cursor_x = screen_x;
+        self.cursor_y = screen_y;
+        if self.active_popup_menu.is_some() {
+            return;
+        }
+        self.focus_from_mouse(target.hwnd);
+        let message = Message {
+            hwnd: target.hwnd,
+            msg: WM_LBUTTONDOWN,
+            wparam: MK_LBUTTON,
+            lparam: mouse_lparam(target.client_x, target.client_y),
+        };
+        self.input_messages.push(message);
+        self.note_queued_message("input-down-client", message);
     }
 
     pub fn activate_menu_bar_at(
@@ -1742,6 +1787,30 @@ impl Hle {
         }
     }
 
+    pub fn post_mouse_button_up_client(&mut self, hwnd: u32, x: u32, y: u32) {
+        const WM_LBUTTONUP: u32 = 0x0202;
+        let (target, screen_x, screen_y) = self.mouse_target_for_client(hwnd, x, y);
+        self.cursor_x = screen_x;
+        self.cursor_y = screen_y;
+        if let Some(command) = self.take_popup_menu_command(screen_x as i32, screen_y as i32) {
+            self.app_messages.push(command);
+            self.note_queued_message("menu-click-client", command);
+            return;
+        }
+        let message = Message {
+            hwnd: target.hwnd,
+            msg: WM_LBUTTONUP,
+            wparam: 0,
+            lparam: mouse_lparam(target.client_x, target.client_y),
+        };
+        self.input_messages.push(message);
+        self.note_queued_message("input-up-client", message);
+        if let Some(command) = self.command_from_click(target.hwnd) {
+            self.app_messages.push(command);
+            self.note_queued_message("control-click-client", command);
+        }
+    }
+
     pub fn post_mouse_right_button_down(&mut self, x: u32, y: u32) {
         const WM_RBUTTONDOWN: u32 = 0x0204;
         const MK_RBUTTON: u32 = 0x0002;
@@ -1761,6 +1830,25 @@ impl Hle {
         self.note_queued_message("input-right-down", message);
     }
 
+    pub fn post_mouse_right_button_down_client(&mut self, hwnd: u32, x: u32, y: u32) {
+        const WM_RBUTTONDOWN: u32 = 0x0204;
+        const MK_RBUTTON: u32 = 0x0002;
+        let (target, screen_x, screen_y) = self.mouse_target_for_client(hwnd, x, y);
+        self.cursor_x = screen_x;
+        self.cursor_y = screen_y;
+        if self.active_popup_menu.is_some() {
+            return;
+        }
+        let message = Message {
+            hwnd: target.hwnd,
+            msg: WM_RBUTTONDOWN,
+            wparam: MK_RBUTTON,
+            lparam: mouse_lparam(target.client_x, target.client_y),
+        };
+        self.input_messages.push(message);
+        self.note_queued_message("input-right-down-client", message);
+    }
+
     pub fn post_mouse_right_button_up(&mut self, x: u32, y: u32) {
         const WM_RBUTTONUP: u32 = 0x0205;
         self.cursor_x = x;
@@ -1777,6 +1865,24 @@ impl Hle {
         };
         self.input_messages.push(message);
         self.note_queued_message("input-right-up", message);
+    }
+
+    pub fn post_mouse_right_button_up_client(&mut self, hwnd: u32, x: u32, y: u32) {
+        const WM_RBUTTONUP: u32 = 0x0205;
+        let (target, screen_x, screen_y) = self.mouse_target_for_client(hwnd, x, y);
+        self.cursor_x = screen_x;
+        self.cursor_y = screen_y;
+        if self.active_popup_menu.is_some() {
+            return;
+        }
+        let message = Message {
+            hwnd: target.hwnd,
+            msg: WM_RBUTTONUP,
+            wparam: 0,
+            lparam: mouse_lparam(target.client_x, target.client_y),
+        };
+        self.input_messages.push(message);
+        self.note_queued_message("input-right-up-client", message);
     }
 
     pub fn post_click(&mut self, x: u32, y: u32) {
@@ -1929,6 +2035,35 @@ impl Hle {
         }
     }
 
+    fn mouse_target_for_client(&self, hwnd: u32, x: u32, y: u32) -> (MouseTarget, u32, u32) {
+        let client_x = x as i32;
+        let client_y = y as i32;
+        let source_hwnd = if self.window(hwnd).is_some() {
+            hwnd
+        } else {
+            0x0002_0001
+        };
+        let (source_x, source_y) = self.mouse_client_origin(source_hwnd);
+        let screen_x = source_x.saturating_add(client_x);
+        let screen_y = source_y.saturating_add(client_y);
+        let target_hwnd = if self.capture_window != 0 && self.window(self.capture_window).is_some()
+        {
+            self.capture_window
+        } else {
+            source_hwnd
+        };
+        let (target_x, target_y) = self.mouse_client_origin(target_hwnd);
+        (
+            MouseTarget {
+                hwnd: target_hwnd,
+                client_x: screen_x.saturating_sub(target_x),
+                client_y: screen_y.saturating_sub(target_y),
+            },
+            screen_x.max(0) as u32,
+            screen_y.max(0) as u32,
+        )
+    }
+
     fn mouse_client_origin(&self, hwnd: u32) -> (i32, i32) {
         self.window(hwnd)
             .map(|window| {
@@ -2020,28 +2155,7 @@ impl Hle {
 
     fn menu_bar_rect_for_window(&self, window: &HleWindow) -> Option<WindowRect> {
         self.window_menu_handle(window)?;
-        let (left, top, right, bottom_limit) = if window_has_hle_frame(window) {
-            (
-                window.rect.left.saturating_add(DIALOG_BORDER),
-                window.rect.top.saturating_add(DIALOG_TITLE_HEIGHT),
-                window.rect.right.saturating_sub(DIALOG_BORDER),
-                window.rect.bottom.saturating_sub(DIALOG_BORDER),
-            )
-        } else {
-            (
-                window.rect.left,
-                window.rect.top,
-                window.rect.right,
-                window.rect.bottom,
-            )
-        };
-        let rect = WindowRect {
-            left,
-            top,
-            right,
-            bottom: top.saturating_add(MENU_BAR_HEIGHT).min(bottom_limit),
-        };
-        (!rect.is_empty()).then_some(rect)
+        None
     }
 
     fn menu_bar_height_for_window(&self, window: &HleWindow) -> i32 {
@@ -2127,6 +2241,10 @@ impl Hle {
 
     pub fn next_message_timer_ms(&self) -> Option<u64> {
         self.timers.iter().map(|timer| timer.next_ms).min()
+    }
+
+    pub fn next_mm_timer_ms(&self) -> Option<u64> {
+        self.mm_timers.iter().map(|timer| timer.next_ms).min()
     }
 
     pub fn set_mm_timer(
@@ -2763,7 +2881,112 @@ impl Hle {
     fn create_gdi_bitmap(&mut self, surface: u32) -> u32 {
         let handle = self.alloc_gdi_handle();
         self.gdi_bitmaps.insert(handle, GdiBitmap { surface });
+        self.set_guest_surface_role(surface, SurfaceRole::Bitmap);
         handle
+    }
+
+    fn register_guest_surface(&mut self, surface: SurfaceInfo, role: SurfaceRole) {
+        self.guest_surfaces
+            .insert(surface.obj, GuestSurface::from_info(surface, role));
+        self.bump_presentation_generation();
+    }
+
+    fn unregister_guest_surface(&mut self, surface: u32) {
+        if self.guest_surfaces.remove(&surface).is_some() {
+            self.bump_presentation_generation();
+        }
+        self.surface_locks.remove(&surface);
+    }
+
+    fn set_guest_surface_role(&mut self, surface: u32, role: SurfaceRole) {
+        let mut changed = false;
+        if let Some(surface) = self.guest_surfaces.get_mut(&surface) {
+            if surface.role != role {
+                surface.role = role;
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_presentation_generation();
+        }
+    }
+
+    fn set_guest_surface_palette(&mut self, surface: SurfaceInfo, palette: u32) {
+        let entry = self
+            .guest_surfaces
+            .entry(surface.obj)
+            .or_insert_with(|| GuestSurface::from_info(surface, surface_role_for_caps(surface.caps)));
+        entry.refresh(surface);
+        if entry.palette != palette {
+            entry.palette = palette;
+            if entry.mark_dirty(surface.full_rect()) {
+                self.bump_presentation_generation();
+            }
+        }
+    }
+
+    fn mark_guest_surfaces_using_palette_dirty(&mut self, palette: u32) {
+        if palette == 0 {
+            return;
+        }
+        let mut changed = false;
+        for surface in self.guest_surfaces.values_mut() {
+            if surface.palette == palette {
+                let dirty = surface.mark_dirty(RectI {
+                    left: 0,
+                    top: 0,
+                    right: surface.width as i32,
+                    bottom: surface.height as i32,
+                });
+                if dirty {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.bump_presentation_generation();
+        }
+    }
+
+    fn mark_guest_surface_dirty(&mut self, surface: SurfaceInfo, rect: RectI) -> bool {
+        let entry = self
+            .guest_surfaces
+            .entry(surface.obj)
+            .or_insert_with(|| GuestSurface::from_info(surface, surface_role_for_caps(surface.caps)));
+        entry.refresh(surface);
+        let dirty = entry.mark_dirty(rect);
+        if dirty {
+            self.bump_presentation_generation();
+        }
+        dirty
+    }
+
+    fn mark_guest_surface_full_dirty(&mut self, surface: SurfaceInfo) -> bool {
+        self.mark_guest_surface_dirty(surface, surface.full_rect())
+    }
+
+    fn remember_surface_lock(&mut self, surface: u32, rect: Option<RectI>) {
+        self.surface_locks.insert(surface, rect);
+    }
+
+    fn take_surface_lock(&mut self, surface: u32) -> Option<Option<RectI>> {
+        self.surface_locks.remove(&surface)
+    }
+
+    #[cfg(test)]
+    fn guest_surface_dirty_rects(&self, surface: u32) -> Vec<RectI> {
+        self.guest_surfaces
+            .get(&surface)
+            .map(|surface| surface.dirty.rects(surface.width, surface.height))
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn guest_surface_generation(&self, surface: u32) -> u64 {
+        self.guest_surfaces
+            .get(&surface)
+            .map(|surface| surface.generation)
+            .unwrap_or(0)
     }
 
     fn create_gdi_brush(&mut self, color: u32, bitmap: u32) -> u32 {
@@ -2819,6 +3042,8 @@ impl Hle {
                 bk_mode: 1,
                 origin_x: 0,
                 origin_y: 0,
+                screen_origin_x: 0,
+                screen_origin_y: 0,
                 brush_origin_x: 0,
                 brush_origin_y: 0,
                 current_x: 0,
@@ -3139,12 +3364,61 @@ impl Hle {
     }
 
     fn mark_window_ddraw_owned(&mut self, hwnd: u32) -> bool {
-        let hwnd = if hwnd == 0 { 0x0002_0001 } else { hwnd };
+        let hwnd = self.normalize_ddraw_hwnd(hwnd);
         let Some(window) = self.windows.get_mut(&hwnd) else {
             return false;
         };
         window.ddraw_owned = true;
         true
+    }
+
+    fn normalize_ddraw_hwnd(&self, hwnd: u32) -> u32 {
+        if hwnd == 0 && self.windows.contains_key(&0x0002_0001) {
+            0x0002_0001
+        } else {
+            hwnd
+        }
+    }
+
+    fn set_ddraw_object_owner(&mut self, obj: u32, hwnd: u32) -> u32 {
+        let hwnd = self.normalize_ddraw_hwnd(hwnd);
+        if obj != 0 && hwnd != 0 {
+            self.ddraw_object_owners.insert(obj, hwnd);
+        }
+        if hwnd != 0 {
+            self.mark_window_ddraw_owned(hwnd);
+        }
+        hwnd
+    }
+
+    fn ddraw_object_owner(&self, obj: u32) -> u32 {
+        self.ddraw_object_owners.get(&obj).copied().unwrap_or(0)
+    }
+
+    fn set_ddraw_clipper_hwnd(&mut self, clip: u32, hwnd: u32) -> u32 {
+        let hwnd = self.normalize_ddraw_hwnd(hwnd);
+        if clip != 0 && hwnd != 0 {
+            self.ddraw_clipper_hwnds.insert(clip, hwnd);
+        }
+        if hwnd != 0 {
+            self.mark_window_ddraw_owned(hwnd);
+        }
+        hwnd
+    }
+
+    fn ddraw_clipper_hwnd(&self, clip: u32) -> u32 {
+        self.ddraw_clipper_hwnds.get(&clip).copied().unwrap_or(0)
+    }
+
+    fn directdraw_primary_for_owner(&self, hwnd: u32) -> Option<u32> {
+        self.guest_surfaces
+            .values()
+            .find_map(|surface| match surface.role {
+                SurfaceRole::DirectDrawPrimary { hwnd: owner } if owner == hwnd => {
+                    Some(surface.handle)
+                }
+                _ => None,
+            })
     }
 
     fn control_by_id(&self, parent: u32, id: u32) -> Option<&HleWindow> {
@@ -3309,7 +3583,7 @@ impl Hle {
             ("DDS_Lock", hle_surface_lock as HleCallback),
             ("DDS_ReleaseDC", hle_surface_release_dc as HleCallback),
             ("DDS_Restore", hle_ret_ok_4 as HleCallback),
-            ("DDS_SetClipper", hle_ret_ok_8 as HleCallback),
+            ("DDS_SetClipper", hle_surface_set_clipper as HleCallback),
             ("DDS_SetColorKey", hle_surface_set_color_key as HleCallback),
             ("DDS_SetOverlayPosition", hle_ret_ok_12 as HleCallback),
             ("DDS_SetPalette", hle_surface_set_palette as HleCallback),
@@ -3348,7 +3622,7 @@ impl Hle {
             ("DDC_AddRef", hle_ret_one as HleCallback),
             ("DDC_Release", hle_ret_one as HleCallback),
             ("DDC_GetClipList", hle_ret_ok_16 as HleCallback),
-            ("DDC_GetHWnd", hle_write_zero_ret_ok as HleCallback),
+            ("DDC_GetHWnd", hle_clipper_get_hwnd as HleCallback),
             ("DDC_Initialize", hle_ret_ok_12 as HleCallback),
             (
                 "DDC_IsClipListChanged",
@@ -4716,10 +4990,10 @@ fn hle_ok_this(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 #[cfg(test)]
 mod hle_base_tests {
     use super::{
-        mouse_lparam, FileBackend, FileReadResult, FileWriteResult, Handle, Hle, HleControlKind,
-        HleDelayTarget, HleEntry, HleMenu, HleMenuItem, HlePopupMenu, HlePopupMenuItem, HleResult,
-        HleWindow, VirtualOpen, WindowRect, DIALOG_BORDER, DIALOG_TITLE_HEIGHT, MENU_BAR_HEIGHT,
-        WS_CAPTION,
+        mouse_lparam, presentation_generation, presentation_snapshot, FileBackend, FileReadResult,
+        FileWriteResult, Handle, Hle, HleControlKind, HleDelayTarget, HleEntry, HleMenu,
+        HleMenuItem, HlePopupMenu, HlePopupMenuItem, HleResult, HleWindow, VirtualOpen,
+        WindowRect, DIALOG_BORDER, DIALOG_TITLE_HEIGHT, WS_CAPTION,
     };
     use crate::Emulator;
     use crate::memory::{Memory, PagePerm};
@@ -5091,16 +5365,9 @@ mod hle_base_tests {
         let mut hle = Hle::new();
         hle.active_popup_menu = Some(HlePopupMenu {
             owner: 0x0002_0001,
-            rect: WindowRect {
-                left: 10,
-                top: 10,
-                right: 160,
-                bottom: 40,
-            },
             items: vec![HlePopupMenuItem {
                 id: 0x9c68,
                 submenu: 0,
-                text: "Playlist Editor".to_string(),
                 rect: WindowRect {
                     left: 12,
                     top: 12,
@@ -5109,7 +5376,6 @@ mod hle_base_tests {
                 },
                 separator: false,
                 enabled: true,
-                checked: false,
             }],
         });
 
@@ -5123,42 +5389,15 @@ mod hle_base_tests {
         assert_eq!(hle.app_messages[0].wparam, 0x9c68);
     }
 
-    #[test]
-    fn menu_bar_click_opens_top_level_submenu() {
-        let mut hle = Hle::new();
-        let submenu = hle.alloc_menu_handle(HleMenu {
-            items: vec![HleMenuItem {
-                id: 0x1234,
-                text: "&Start".to_string(),
-                submenu: 0,
-                separator: false,
-                enabled: true,
-                checked: false,
-            }],
-        });
-        let menu = hle.alloc_menu_handle(HleMenu {
-            items: vec![HleMenuItem {
-                id: 0,
-                text: "&Game".to_string(),
-                submenu,
-                separator: false,
-                enabled: true,
-                checked: false,
-            }],
-        });
-        hle.register_window(HleWindow {
-            hwnd: 0x0002_0001,
-            parent: 0,
-            id: menu,
-            class_name: "main".to_string(),
-            text: "Main".to_string(),
-            rect: WindowRect {
-                left: 10,
-                top: 20,
-                right: 220,
-                bottom: 180,
-            },
-            style: WS_CAPTION,
+    fn test_window(hwnd: u32, parent: u32, rect: WindowRect, style: u32) -> HleWindow {
+        HleWindow {
+            hwnd,
+            parent,
+            id: 0,
+            class_name: "TestWindow".to_string(),
+            text: String::new(),
+            rect,
+            style,
             ex_style: 0,
             proc: 0x0040_1000,
             user_data: 0,
@@ -5170,75 +5409,131 @@ mod hle_base_tests {
             invalid_rect: None,
             erase_pending: false,
             last_generated_paint_frame: 0,
+            client_surface: 0,
             ddraw_owned: false,
-        });
-
-        let x = (10 + DIALOG_BORDER + 8) as u32;
-        let y = (20 + DIALOG_TITLE_HEIGHT + 4) as u32;
-        assert!(hle.activate_menu_bar_at(x, y, 640, 480));
-
-        let popup = hle.active_popup_menu.as_ref().unwrap();
-        assert_eq!(popup.owner, 0x0002_0001);
-        assert_eq!(popup.rect.top, 20 + DIALOG_TITLE_HEIGHT + MENU_BAR_HEIGHT);
-        assert_eq!(popup.items.len(), 1);
-        assert_eq!(popup.items[0].id, 0x1234);
+        }
     }
 
     #[test]
-    fn render_hle_windows_draws_menu_bar() {
-        let mut emu = Emulator::new();
-        let submenu = emu.hle.alloc_menu_handle(HleMenu {
+    fn menu_bar_geometry_and_hit_testing_are_frontend_owned() {
+        let mut hle = Hle::new();
+        let menu = hle.alloc_menu_handle(HleMenu {
             items: vec![HleMenuItem {
                 id: 0x1234,
                 text: "&Start".to_string(),
                 submenu: 0,
                 separator: false,
                 enabled: true,
-                checked: false,
             }],
         });
-        let menu = emu.hle.alloc_menu_handle(HleMenu {
-            items: vec![HleMenuItem {
-                id: 0,
-                text: "&Game".to_string(),
-                submenu,
-                separator: false,
-                enabled: true,
-                checked: false,
-            }],
-        });
-        emu.hle.register_window(HleWindow {
-            hwnd: 0x0002_0001,
-            parent: 0,
-            id: menu,
-            class_name: "main".to_string(),
-            text: "Main".to_string(),
-            rect: WindowRect {
-                left: 0,
-                top: 0,
-                right: 200,
-                bottom: 100,
+        let mut window = test_window(
+            0x0002_0001,
+            0,
+            WindowRect {
+                left: 10,
+                top: 20,
+                right: 220,
+                bottom: 180,
             },
-            style: 0,
-            ex_style: 0,
-            proc: 0,
-            user_data: 0,
-            extra: Default::default(),
-            enabled: true,
-            visible: true,
-            control_kind: HleControlKind::Window,
-            background_brush: 0,
-            invalid_rect: None,
-            erase_pending: false,
-            last_generated_paint_frame: 0,
-            ddraw_owned: false,
-        });
+            WS_CAPTION,
+        );
+        window.id = menu;
+        hle.register_window(window);
+
+        let x = (10 + DIALOG_BORDER + 8) as u32;
+        let y = (20 + DIALOG_TITLE_HEIGHT + 4) as u32;
+
+        assert_eq!(
+            hle.menu_bar_height_for_window(hle.window(0x0002_0001).unwrap()),
+            0
+        );
+        assert!(!hle.is_menu_bar_at(x, y));
+    }
+
+    #[test]
+    fn render_hle_windows_marks_metadata_without_allocating_surfaces() {
+        let mut emu = Emulator::new();
+        emu.hle.register_window(test_window(
+            0x0002_0001,
+            0,
+            WindowRect {
+                left: 10,
+                top: 20,
+                right: 220,
+                bottom: 180,
+            },
+            WS_CAPTION,
+        ));
+
+        let before = presentation_generation(&emu);
 
         super::render_hle_windows(&mut emu);
 
-        let fb = emu.backend.framebuffer();
-        let offset = (5 * emu.backend.width() as usize + 5) * 4;
-        assert_ne!(&fb[offset..offset + 3], &[0, 0, 0]);
+        assert!(presentation_generation(&emu) > before);
+        assert!(presentation_snapshot(&emu).surfaces.is_empty());
+    }
+
+    #[test]
+    fn client_mouse_down_uses_source_hwnd_client_coordinates() {
+        let mut hle = Hle::new();
+        hle.register_window(test_window(
+            0x0002_0001,
+            0,
+            WindowRect {
+                left: 10,
+                top: 20,
+                right: 180,
+                bottom: 160,
+            },
+            WS_CAPTION,
+        ));
+
+        hle.post_mouse_button_down_client(0x0002_0001, 12, 34);
+
+        assert_eq!(hle.cursor_x, (10 + DIALOG_BORDER + 12) as u32);
+        assert_eq!(hle.cursor_y, (20 + DIALOG_TITLE_HEIGHT + 34) as u32);
+        assert_eq!(hle.focus_window, 0x0002_0001);
+        assert_eq!(hle.input_messages.len(), 1);
+        assert_eq!(hle.input_messages[0].hwnd, 0x0002_0001);
+        assert_eq!(hle.input_messages[0].msg, 0x0201);
+        assert_eq!(hle.input_messages[0].lparam, mouse_lparam(12, 34));
+    }
+
+    #[test]
+    fn client_mouse_capture_translates_to_capture_hwnd_client_coordinates() {
+        let mut hle = Hle::new();
+        hle.register_window(test_window(
+            0x0002_0001,
+            0,
+            WindowRect {
+                left: 10,
+                top: 20,
+                right: 180,
+                bottom: 160,
+            },
+            WS_CAPTION,
+        ));
+        hle.register_window(test_window(
+            0x0002_0005,
+            0,
+            WindowRect {
+                left: 5,
+                top: 10,
+                right: 160,
+                bottom: 140,
+            },
+            WS_CAPTION,
+        ));
+        hle.capture_window = 0x0002_0005;
+
+        hle.post_mouse_move_client(0x0002_0001, 12, 34);
+
+        assert_eq!(hle.cursor_x, (10 + DIALOG_BORDER + 12) as u32);
+        assert_eq!(hle.cursor_y, (20 + DIALOG_TITLE_HEIGHT + 34) as u32);
+        assert_eq!(hle.input_messages.len(), 1);
+        assert_eq!(hle.input_messages[0].hwnd, 0x0002_0005);
+        assert_eq!(hle.input_messages[0].msg, 0x0200);
+        assert_eq!(hle.input_messages[0].lparam, mouse_lparam(17, 44));
     }
 
     #[test]
@@ -5268,6 +5563,7 @@ mod hle_base_tests {
             invalid_rect: None,
             erase_pending: false,
             last_generated_paint_frame: 0,
+            client_surface: 0,
             ddraw_owned: false,
         });
 
@@ -5307,6 +5603,7 @@ mod hle_base_tests {
             invalid_rect: None,
             erase_pending: false,
             last_generated_paint_frame: 0,
+            client_surface: 0,
             ddraw_owned: false,
         });
 
@@ -5343,6 +5640,7 @@ mod hle_base_tests {
             invalid_rect: None,
             erase_pending: false,
             last_generated_paint_frame: 0,
+            client_surface: 0,
             ddraw_owned: false,
         });
         hle.register_window(HleWindow {
@@ -5369,6 +5667,7 @@ mod hle_base_tests {
             invalid_rect: None,
             erase_pending: false,
             last_generated_paint_frame: 0,
+            client_surface: 0,
             ddraw_owned: false,
         });
 
@@ -5405,6 +5704,7 @@ mod hle_base_tests {
             invalid_rect: None,
             erase_pending: false,
             last_generated_paint_frame: 0,
+            client_surface: 0,
             ddraw_owned: false,
         });
         hle.register_window(HleWindow {
@@ -5431,6 +5731,7 @@ mod hle_base_tests {
             invalid_rect: None,
             erase_pending: false,
             last_generated_paint_frame: 0,
+            client_surface: 0,
             ddraw_owned: false,
         });
 
@@ -5517,7 +5818,7 @@ mod hle_base_tests {
     }
 
     #[test]
-    fn live_delay_target_rounds_guest_ms_to_frontend_frames() {
+    fn live_delay_target_floors_guest_ms_to_frontend_frames() {
         let mut hle = Hle::new();
         hle.set_frontend_timing(100, 10_000);
 
@@ -5538,8 +5839,43 @@ mod hle_base_tests {
         assert_eq!(
             hle.delay_target(15, 7),
             HleDelayTarget {
+                delay_ms: 10,
+                frame_count: 1,
+            }
+        );
+        assert_eq!(
+            hle.delay_target(20, 7),
+            HleDelayTarget {
                 delay_ms: 20,
                 frame_count: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn live_delay_target_uses_fps_for_floor_frame_count() {
+        let mut hle = Hle::new();
+        hle.set_frontend_timing(60, 16_667);
+
+        assert_eq!(
+            hle.delay_target(33, 7),
+            HleDelayTarget {
+                delay_ms: 16,
+                frame_count: 1,
+            }
+        );
+        assert_eq!(
+            hle.delay_target(34, 7),
+            HleDelayTarget {
+                delay_ms: 33,
+                frame_count: 2,
+            }
+        );
+        assert_eq!(
+            hle.delay_target(100, 7),
+            HleDelayTarget {
+                delay_ms: 100,
+                frame_count: 6,
             }
         );
     }

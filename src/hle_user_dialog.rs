@@ -207,7 +207,7 @@ fn adjust_window_rect_impl(emu: &mut Emulator, rect: u32, style: u32, menu: u32,
 }
 
 // BOOL TrackPopupMenu(HMENU menu, UINT flags, int x, int y, int reserved, HWND hwnd, const RECT *rect)
-// Draw a tracked popup menu; item clicks later post WM_COMMAND to the owner.
+// Track popup menu state; item clicks later post WM_COMMAND to the owner.
 fn hle_track_popup_menu(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     const TPM_RETURNCMD: u32 = 0x0000_0100;
     let menu = arg(emu, 0);
@@ -217,7 +217,7 @@ fn hle_track_popup_menu(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let hwnd = arg(emu, 5);
     if let Some(popup) = build_popup_menu(emu, menu, hwnd, x, y) {
         emu.hle.active_popup_menu = Some(popup);
-        render_active_popup_menu_overlay(emu);
+        render_hle_windows(emu);
         ret(emu, if (flags & TPM_RETURNCMD) != 0 { 0 } else { 1 });
     } else {
         ret(emu, 0);
@@ -927,22 +927,14 @@ fn build_popup_menu_from_hle(
         popup_items.push(HlePopupMenuItem {
             id: item.id,
             submenu: item.submenu,
-            text: item.text.clone(),
             rect,
             separator: item.separator,
             enabled: item.enabled,
-            checked: item.checked,
         });
         row += item_height;
     }
     Some(HlePopupMenu {
         owner,
-        rect: WindowRect {
-            left,
-            top,
-            right: left + width,
-            bottom: top + height,
-        },
         items: popup_items,
     })
 }
@@ -1001,11 +993,6 @@ fn is_clickable_button_style(style: u32) -> bool {
     (style & 0x000f) != BS_GROUPBOX
 }
 
-fn button_style_is_groupbox(style: u32) -> bool {
-    const BS_GROUPBOX: u32 = 0x0007;
-    (style & 0x000f) == BS_GROUPBOX
-}
-
 fn button_style_is_ownerdraw(style: u32) -> bool {
     const BS_OWNERDRAW: u32 = 0x000b;
     (style & 0x000f) == BS_OWNERDRAW
@@ -1051,7 +1038,6 @@ fn parse_standard_menu_template(emu: &mut Emulator, addr: u32, size: u32) -> Opt
 fn parse_standard_menu_items(emu: &mut Emulator, r: &mut TemplateReader) -> Option<u32> {
     const MF_GRAYED: u32 = 0x0001;
     const MF_DISABLED: u32 = 0x0002;
-    const MF_CHECKED: u32 = 0x0008;
     const MF_POPUP: u32 = 0x0010;
     const MF_END: u32 = 0x0080;
 
@@ -1076,7 +1062,6 @@ fn parse_standard_menu_items(emu: &mut Emulator, r: &mut TemplateReader) -> Opti
             submenu,
             separator,
             enabled: (flags & (MF_GRAYED | MF_DISABLED)) == 0,
-            checked: (flags & MF_CHECKED) != 0,
         });
         if is_end {
             break;
@@ -1266,7 +1251,6 @@ fn create_dialog_param_common(
     let proc = arg(emu, 3);
     let param = arg(emu, 4);
     let hwnd = emu.hle.alloc_window_handle(parent);
-    ensure_gdi_screen_surface(emu);
     create_dialog_window_from_template(emu, inst, template, hwnd, parent, proc, !returns_hwnd);
     render_hle_windows(emu);
     let result = if returns_hwnd { hwnd } else { hwnd.max(1) };
@@ -1303,7 +1287,6 @@ fn create_dialog_indirect_common(
     let hwnd = emu.hle.alloc_window_handle(parent);
     let template = parse_dialog_template(&emu.memory, template_ptr, 0x0001_0000)
         .unwrap_or_else(default_dialog_template);
-    ensure_gdi_screen_surface(emu);
     create_dialog_window_from_template_data(emu, template, hwnd, parent, proc, !returns_hwnd);
     render_hle_windows(emu);
     let result = if returns_hwnd { hwnd } else { hwnd.max(1) };
@@ -1392,8 +1375,10 @@ fn create_dialog_window_from_template_data(
         invalid_rect: None,
         erase_pending: false,
         last_generated_paint_frame: 0,
+        client_surface: 0,
         ddraw_owned: false,
     });
+    ensure_window_client_surface(emu, hwnd);
     for control in template.controls {
         let child = emu.hle.alloc_window_handle(hwnd);
         let x = client_left.saturating_add(dialog_unit_x(control.x));
@@ -1425,326 +1410,10 @@ fn create_dialog_window_from_template_data(
             invalid_rect: None,
             erase_pending: false,
             last_generated_paint_frame: 0,
+            client_surface: 0,
             ddraw_owned: false,
         });
-    }
-}
-
-fn draw_menu_overlays_on_surface(emu: &mut Emulator, surface: SurfaceInfo, surf: u32) {
-    let mut windows = emu
-        .hle
-        .windows
-        .values()
-        .filter(|window| window.parent == 0 && window.visible && window.ddraw_owned)
-        .cloned()
-        .collect::<Vec<_>>();
-    windows.sort_by_key(|window| window.hwnd);
-    for window in windows {
-        draw_menu_bar_for_window(emu, surface, surf, &window);
-    }
-}
-
-fn draw_menu_overlays_on_framebuffer(emu: &mut Emulator) -> bool {
-    let drew_popup = emu.hle.active_popup_menu.is_some();
-    if drew_popup {
-        draw_active_popup_menu_framebuffer(emu);
-    }
-    drew_popup
-}
-
-fn draw_menu_bar_for_window(
-    emu: &mut Emulator,
-    surface: SurfaceInfo,
-    surf: u32,
-    window: &HleWindow,
-) {
-    let Some(bar) = emu.hle.menu_bar_rect_for_window(window) else {
-        return;
-    };
-    let Some(menu_handle) = emu.hle.window_menu_handle(window) else {
-        return;
-    };
-    let Some(menu) = emu.hle.menu(menu_handle).cloned() else {
-        return;
-    };
-
-    let rect = RectI {
-        left: bar.left,
-        top: bar.top,
-        right: bar.right,
-        bottom: bar.bottom,
-    };
-    fill_surface_rect(emu, surface, rect, 0xc618).hle();
-    fill_surface_rect(
-        emu,
-        surface,
-        RectI {
-            left: rect.left,
-            top: rect.bottom.saturating_sub(1),
-            right: rect.right,
-            bottom: rect.bottom,
-        },
-        0x8410,
-    )
-    .hle();
-
-    let mut left = bar.left + 4;
-    for item in menu.items.iter().filter(|item| !item.separator) {
-        let width = menu_bar_item_width(&item.text);
-        let item_rect = RectI {
-            left,
-            top: bar.top,
-            right: (left + width).min(bar.right),
-            bottom: bar.bottom,
-        };
-        if item_rect.width() <= 0 || item_rect.height() <= 0 {
-            break;
-        }
-        let color = if item.enabled { 0x0000_0000 } else { 0x0080_8080 };
-        draw_text_left(
-            emu,
-            surf,
-            &menu_display_text(&item.text),
-            item_rect.left + 8,
-            item_rect.top + 4,
-            item_rect,
-            color,
-        );
-        left += width;
-        if left >= bar.right {
-            break;
-        }
-    }
-}
-
-fn draw_active_popup_menu_framebuffer(emu: &mut Emulator) {
-    let Some(popup) = emu.hle.active_popup_menu.clone() else {
-        return;
-    };
-    let rect = RectI {
-        left: popup.rect.left,
-        top: popup.rect.top,
-        right: popup.rect.right,
-        bottom: popup.rect.bottom,
-    };
-    fill_framebuffer_rect(emu, rect, WIN_FACE);
-    draw_framebuffer_button_edge(emu, rect, true);
-    for item in &popup.items {
-        let item_rect = RectI {
-            left: item.rect.left,
-            top: item.rect.top,
-            right: item.rect.right,
-            bottom: item.rect.bottom,
-        };
-        if item.separator {
-            let y = item_rect.top + item_rect.height() / 2;
-            fill_framebuffer_rect(
-                emu,
-                RectI {
-                    left: item_rect.left + 4,
-                    top: y,
-                    right: item_rect.right - 4,
-                    bottom: y + 1,
-                },
-                WIN_SHADOW,
-            );
-            continue;
-        }
-        let color = if item.enabled { WIN_TEXT } else { WIN_DISABLED_TEXT };
-        if item.checked {
-            draw_framebuffer_text_left(
-                emu,
-                "*",
-                item_rect.left + 3,
-                item_rect.top + 4,
-                item_rect,
-                color,
-            );
-        }
-        let text = menu_display_text(&item.text);
-        draw_framebuffer_text_left(
-            emu,
-            &text,
-            item_rect.left + 18,
-            item_rect.top + 4,
-            item_rect,
-            color,
-        );
-        if item.submenu != 0 {
-            draw_framebuffer_text_right(emu, ">", item_rect, color);
-        }
-    }
-}
-
-fn draw_framebuffer_button_edge(emu: &mut Emulator, rect: RectI, enabled: bool) {
-    let highlight = if enabled { WIN_HIGHLIGHT } else { WIN_FACE };
-    let shadow = if enabled { WIN_SHADOW } else { WIN_DISABLED_TEXT };
-    fill_framebuffer_rect(
-        emu,
-        RectI {
-            left: rect.left,
-            top: rect.top,
-            right: rect.right,
-            bottom: rect.top + 1,
-        },
-        highlight,
-    );
-    fill_framebuffer_rect(
-        emu,
-        RectI {
-            left: rect.left,
-            top: rect.top,
-            right: rect.left + 1,
-            bottom: rect.bottom,
-        },
-        highlight,
-    );
-    fill_framebuffer_rect(
-        emu,
-        RectI {
-            left: rect.left,
-            top: rect.bottom - 1,
-            right: rect.right,
-            bottom: rect.bottom,
-        },
-        shadow,
-    );
-    fill_framebuffer_rect(
-        emu,
-        RectI {
-            left: rect.right - 1,
-            top: rect.top,
-            right: rect.right,
-            bottom: rect.bottom,
-        },
-        shadow,
-    );
-    draw_framebuffer_rect_outline(emu, rect, WIN_TEXT, 1);
-}
-
-fn render_active_popup_menu_overlay(emu: &mut Emulator) {
-    if emu.hle.active_popup_menu.is_none() {
-        return;
-    }
-    let surf = ensure_gdi_screen_surface(emu);
-    let surface = read_surface_info(emu, surf).hle();
-    present_surface_if_primary(emu, surface).hle();
-}
-
-fn draw_hle_control(emu: &mut Emulator, surface: SurfaceInfo, surf: u32, control: &HleWindow) {
-    if control.ddraw_owned {
-        return;
-    }
-    let rect = RectI {
-        left: control.rect.left,
-        top: control.rect.top,
-        right: control.rect.right,
-        bottom: control.rect.bottom,
-    };
-    match control.control_kind {
-        HleControlKind::Button if button_style_is_groupbox(control.style) => {
-            draw_rect_outline(emu, surface, rect, 0x8410, 1);
-            if !control.text.is_empty() {
-                draw_text_left(
-                    emu,
-                    surf,
-                    &control.text,
-                    rect.left + 8,
-                    rect.top - 1,
-                    rect,
-                    0x0000_0000,
-                );
-            }
-        }
-        HleControlKind::Button if button_style_is_ownerdraw(control.style) => {
-            // Owner-draw buttons are painted by the parent in response to
-            // WM_DRAWITEM; synthesizing a stock button here would cover it.
-        }
-        HleControlKind::Button => {
-            fill_surface_rect(emu, surface, rect, 0xc618).hle();
-            draw_button_edge(emu, surface, rect, control.enabled);
-            let color = if control.enabled { 0x0000_0000 } else { 0x0080_8080 };
-            draw_text_center(emu, surf, &control.text, rect, color);
-        }
-        HleControlKind::Static | HleControlKind::Edit => {
-            fill_surface_rect(emu, surface, rect, 0xffff).hle();
-            draw_inset_edge(emu, surface, rect);
-            let color = if control.enabled { 0x0000_0000 } else { 0x0080_8080 };
-            if (control.style & 0x0003) == 0x0002 {
-                draw_text_right(emu, surf, &control.text, rect, color);
-            } else if (control.style & 0x0003) == 0x0001 {
-                draw_text_center(emu, surf, &control.text, rect, color);
-            } else {
-                draw_text_left(emu, surf, &control.text, rect.left + 4, rect.top + 4, rect, color);
-            }
-        }
-        HleControlKind::Window => {
-            // USER does not synthesize a client paint for arbitrary custom child
-            // classes. Preserve app-drawn pixels here; nested stock controls are
-            // drawn by the recursive child walk in the window renderer.
-        }
-    }
-}
-
-fn draw_button_edge(emu: &mut Emulator, surface: SurfaceInfo, rect: RectI, enabled: bool) {
-    let highlight = if enabled { 0xffff } else { 0xdedb };
-    let shadow = if enabled { 0x8410 } else { 0xad55 };
-    fill_surface_rect(
-        emu,
-        surface,
-        RectI {
-            left: rect.left,
-            top: rect.top,
-            right: rect.right,
-            bottom: rect.top + 1,
-        },
-        highlight,
-    )
-    .hle();
-    fill_surface_rect(
-        emu,
-        surface,
-        RectI {
-            left: rect.left,
-            top: rect.top,
-            right: rect.left + 1,
-            bottom: rect.bottom,
-        },
-        highlight,
-    )
-    .hle();
-    fill_surface_rect(
-        emu,
-        surface,
-        RectI {
-            left: rect.left,
-            top: rect.bottom - 1,
-            right: rect.right,
-            bottom: rect.bottom,
-        },
-        shadow,
-    )
-    .hle();
-    fill_surface_rect(
-        emu,
-        surface,
-        RectI {
-            left: rect.right - 1,
-            top: rect.top,
-            right: rect.right,
-            bottom: rect.bottom,
-        },
-        shadow,
-    )
-    .hle();
-    draw_rect_outline(emu, surface, rect, 0x0000, 1);
-}
-
-fn hle_dialog_text_metrics() -> GdiLineMetrics {
-    GdiLineMetrics {
-        height: 14,
-        char_width: 8,
-        extra: 0,
+        ensure_window_client_surface(emu, child);
     }
 }
 

@@ -183,6 +183,8 @@ fn hle_create_compatible_dc(emu: &mut Emulator, _: &HleEntry) -> HleResult {
             bk_mode: 1,
             origin_x: 0,
             origin_y: 0,
+            screen_origin_x: 0,
+            screen_origin_y: 0,
             brush_origin_x: 0,
             brush_origin_y: 0,
             current_x: 0,
@@ -195,7 +197,7 @@ fn hle_create_compatible_dc(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 fn create_ic_impl(emu: &mut Emulator) -> u32 {
-    create_gdi_screen_dc(emu, 0)
+    create_gdi_client_dc(emu, 0)
 }
 
 // HDC CreateICA(LPCSTR driver, LPCSTR device, LPCSTR output, const DEVMODEA *init)
@@ -422,13 +424,13 @@ fn hle_restore_dc(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // BOOL GetDCOrgEx(HDC hdc, LPPOINT point)
-// Return the tracked device origin for a fake surface-backed DC.
+// Return the tracked screen-space origin for a fake surface-backed DC.
 fn hle_get_dc_org_ex(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let dc = gdi_dc_or_default(emu, arg(emu, 0));
     let point = arg(emu, 1);
     if point != 0 {
-        emu.memory.write_u32(point, dc.origin_x as u32).hle();
-        emu.memory.write_u32(point + 4, dc.origin_y as u32).hle();
+        emu.memory.write_u32(point, dc.screen_origin_x as u32).hle();
+        emu.memory.write_u32(point + 4, dc.screen_origin_y as u32).hle();
     }
     ret(emu, 1);
     HleResult::Retn(8)
@@ -597,7 +599,6 @@ fn hle_stretch_blt(emu: &mut Emulator, _: &HleEntry) -> HleResult {
             selected_brush_colorref(emu, dst_dc),
             dst_dc,
         );
-        mark_gdi_screen_surface_dirty(emu, dst);
     }
     ret(emu, 1);
     HleResult::Retn(44)
@@ -668,6 +669,16 @@ fn blit_surface_rect_rop(
             write_surface_pixel_colorref(emu, dst, x, y, color);
         }
     }
+    mark_surface_dirty_rect(
+        emu,
+        dst,
+        RectI {
+            left: dst_x.saturating_add(left),
+            top: dst_y.saturating_add(top),
+            right: dst_x.saturating_add(right),
+            bottom: dst_y.saturating_add(bottom),
+        },
+    );
     finish_primary_gdi_update(emu, dst).hle();
 }
 
@@ -707,6 +718,16 @@ fn draw_gdi_rect_colorref_for_dc(
             }
         }
     }
+    mark_surface_dirty_rect(
+        emu,
+        surface,
+        RectI {
+            left,
+            top,
+            right,
+            bottom,
+        },
+    );
 }
 
 fn stretch_surface_rect_rop(
@@ -745,6 +766,7 @@ fn stretch_surface_rect_rop(
             write_surface_pixel_colorref(emu, dst, x, y, color);
         }
     }
+    mark_surface_dirty_rect(emu, dst, dst_rect);
 }
 
 fn selected_brush_colorref(emu: &Emulator, dc: GdiDc) -> u32 {
@@ -842,6 +864,8 @@ fn draw_gdi_line(
     colorref: u32,
     rop2: u32,
 ) {
+    let start_x = x0;
+    let start_y = y0;
     let dx = (x1 - x0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
     let dy = -(y1 - y0).abs();
@@ -864,7 +888,16 @@ fn draw_gdi_line(
             y0 = y0.saturating_add(sy);
         }
     }
-    mark_gdi_screen_surface_dirty(emu, surface);
+    mark_surface_dirty_rect(
+        emu,
+        surface,
+        RectI {
+            left: start_x.min(x1),
+            top: start_y.min(y1),
+            right: start_x.max(x1).saturating_add(1),
+            bottom: start_y.max(y1).saturating_add(1),
+        },
+    );
 }
 
 // HBRUSH GetSysColorBrush(int index)
@@ -1079,9 +1112,9 @@ fn hle_set_dibits_to_device(emu: &mut Emulator, _: &HleEntry) -> HleResult {
         "gdi SetDIBitsToDevice hdc={hdc:08x} surf={:08x} dst=({x},{y} {width}x{height}) src=({src_x},{src_y}) start={start_scan} lines={scan_lines} bits={bits:08x} info={info:08x} use={color_use}",
         dc.surface,
     );
-    let (copied, surface) = if dc.surface != 0 && width > 0 && height > 0 && bits != 0 && info != 0 {
+    let copied = if dc.surface != 0 && width > 0 && height > 0 && bits != 0 && info != 0 {
         let surface = read_surface_info(emu, dc.surface).hle();
-        let copied = read_dib_info(emu, info)
+        read_dib_info(emu, info)
             .and_then(|dib| {
                 let src_rect = dib_lower_left_src_rect(dib, src_x, src_y, width, height);
                 trace_gdi!(
@@ -1110,16 +1143,10 @@ fn hle_set_dibits_to_device(emu: &mut Emulator, _: &HleEntry) -> HleResult {
                     Some(dc),
                 )
             })
-            .unwrap_or(0);
-        (copied, Some(surface))
+            .unwrap_or(0)
     } else {
-        (0, None)
+        0
     };
-    if copied != 0 {
-        if let Some(surface) = surface {
-            mark_gdi_screen_surface_dirty(emu, surface);
-        }
-    }
     ret(emu, copied);
     HleResult::Retn(48)
 }
@@ -1145,7 +1172,7 @@ fn hle_stretch_dibits(emu: &mut Emulator, _: &HleEntry) -> HleResult {
         "gdi StretchDIBits hdc={hdc:08x} surf={:08x} dst=({x},{y} {dst_w}x{dst_h}) src=({src_x},{src_y} {src_w}x{src_h}) bits={bits:08x} info={info:08x} use={color_use} rop={rop:08x}",
         dc.surface,
     );
-    let (copied, surface) = if (rop & 0x00ff_ffff) == 0x00cc_0020
+    let copied = if (rop & 0x00ff_ffff) == 0x00cc_0020
         && dc.surface != 0
         && dst_w != 0
         && dst_h != 0
@@ -1157,7 +1184,7 @@ fn hle_stretch_dibits(emu: &mut Emulator, _: &HleEntry) -> HleResult {
         let surface = read_surface_info(emu, dc.surface).hle();
         let (dst_left, dst_right) = ordered_span(x.saturating_add(dc.origin_x), dst_w);
         let (dst_top, dst_bottom) = ordered_span(y.saturating_add(dc.origin_y), dst_h);
-        let copied = read_dib_info(emu, info)
+        read_dib_info(emu, info)
             .and_then(|dib| {
                 let src_rect = dib_stretch_src_rect(dib, src_x, src_y, src_w, src_h, dst_w, dst_h);
                 trace_gdi!(
@@ -1186,16 +1213,10 @@ fn hle_stretch_dibits(emu: &mut Emulator, _: &HleEntry) -> HleResult {
                     Some(dc),
                 )
             })
-            .unwrap_or(0);
-        (copied, Some(surface))
+            .unwrap_or(0)
     } else {
-        (0, None)
+        0
     };
-    if copied != 0 {
-        if let Some(surface) = surface {
-            mark_gdi_screen_surface_dirty(emu, surface);
-        }
-    }
     ret(emu, copied);
     HleResult::Retn(52)
 }
@@ -1479,6 +1500,8 @@ fn gdi_dc_or_default(emu: &Emulator, hdc: u32) -> GdiDc {
         bk_mode: 1,
         origin_x: 0,
         origin_y: 0,
+        screen_origin_x: 0,
+        screen_origin_y: 0,
         brush_origin_x: 0,
         brush_origin_y: 0,
         current_x: 0,
@@ -1487,7 +1510,8 @@ fn gdi_dc_or_default(emu: &Emulator, hdc: u32) -> GdiDc {
 }
 
 fn gdi_dc_draw_point_visible(emu: &Emulator, dc: GdiDc, x: i32, y: i32) -> bool {
-    dc.hwnd == 0 || !window_screen_point_occluded_by_higher_top_level(emu, dc.hwnd, x, y)
+    let _ = (emu, dc, x, y);
+    true
 }
 
 fn gdi_device_point_visible(emu: &Emulator, dc: GdiDc, x: i32, y: i32) -> bool {
@@ -1684,7 +1708,16 @@ fn draw_gdi_text(
     });
     let surface = read_surface_info(emu, dc.surface).hle();
     if draw_gdi_text_with_canvas(emu, surface, dc, bytes, x, y, metrics, clip) {
-        mark_gdi_screen_surface_dirty(emu, surface);
+        mark_surface_dirty_rect(
+            emu,
+            surface,
+            RectI {
+                left: x,
+                top: y,
+                right: x.saturating_add(width),
+                bottom: y.saturating_add(metrics.height),
+            },
+        );
         return;
     }
     let mut cursor_x = x;
@@ -1709,7 +1742,16 @@ fn draw_gdi_text(
         cursor_x = cursor_x.saturating_add(glyph.width);
         glyphs += 1;
     }
-    mark_gdi_screen_surface_dirty(emu, surface);
+    mark_surface_dirty_rect(
+        emu,
+        surface,
+        RectI {
+            left: x,
+            top: y,
+            right: x.saturating_add(width),
+            bottom: y.saturating_add(metrics.height),
+        },
+    );
 }
 
 fn update_text_current_pos(emu: &mut Emulator, hdc: u32, dc: GdiDc, layout: &GdiTextLayout) {
@@ -1904,6 +1946,7 @@ fn copy_create_bitmap_bits(
             }
         }
     }
+    mark_surface_dirty_rect(emu, dst, dst.full_rect());
 }
 
 fn create_bitmap_pixel_colorref(row: &[u8], x: u32, bpp: u32) -> Option<u32> {
@@ -2258,6 +2301,18 @@ fn blit_dib_to_surface(
         }
     }
     let copied = scan_written.iter().filter(|written| **written).count() as u32;
+    if copied != 0 {
+        mark_surface_dirty_rect(
+            emu,
+            dst,
+            RectI {
+                left,
+                top,
+                right,
+                bottom,
+            },
+        );
+    }
     Some(if copied != 0 {
         copied
     } else if tracked_scans == 0 {
@@ -2334,69 +2389,105 @@ fn dib_pixel_565(row: &[u8], x: u32, bpp: u32, palette: &[u16]) -> Option<u16> {
     }
 }
 
-fn ensure_gdi_screen_surface(emu: &mut Emulator) -> u32 {
-    if emu.hle.gdi_screen_surface != 0 {
-        return emu.hle.gdi_screen_surface;
+fn ensure_window_client_surface(emu: &mut Emulator, hwnd: u32) -> u32 {
+    if hwnd == 0 || hwnd == HLE_DESKTOP_WINDOW || emu.hle.window(hwnd).is_none() {
+        return 0;
     }
-    let surf = create_surface_with_format(
-        emu,
-        emu.backend.width().max(1),
-        emu.backend.height().max(1),
-        emu.hle.ddraw_bpp.max(8),
-        0x200,
-    )
-    .hle();
-    emu.hle.gdi_screen_surface = surf;
-    emu.hle.mark_hle_windows_dirty();
+
+    let owner = top_level_hwnd_for(emu, hwnd).unwrap_or(hwnd);
+    if owner != hwnd {
+        let old = emu
+            .hle
+            .window(hwnd)
+            .map(|window| window.client_surface)
+            .unwrap_or(0);
+        let owner_surface = emu
+            .hle
+            .window(owner)
+            .map(|window| window.client_surface)
+            .unwrap_or(0);
+        if old != 0 {
+            if let Some(window) = emu.hle.window_mut(hwnd) {
+                window.client_surface = 0;
+            }
+            if old != owner_surface {
+                free_surface_allocations(emu, old).hle();
+            }
+        }
+        return ensure_window_client_surface(emu, owner);
+    }
+
+    if emu
+        .hle
+        .window(hwnd)
+        .is_some_and(|window| window.ddraw_owned)
+    {
+        return emu
+            .hle
+            .window(hwnd)
+            .map(|window| window.client_surface)
+            .unwrap_or(0);
+    }
+
+    let (_, _, right, bottom) = window_client_rect(emu, hwnd);
+    let width = right.max(1) as u32;
+    let height = bottom.max(1) as u32;
+    let bpp = emu.hle.ddraw_bpp.max(8);
+    let old = emu
+        .hle
+        .window(hwnd)
+        .map(|window| window.client_surface)
+        .unwrap_or(0);
+
+    if old != 0 {
+        if let Ok(surface) = read_surface_info(emu, old) {
+            if surface.width == width && surface.height == height && surface.bpp == bpp {
+                emu.hle
+                    .set_guest_surface_role(old, SurfaceRole::WindowClient { hwnd });
+                return old;
+            }
+        }
+        if let Some(window) = emu.hle.window_mut(hwnd) {
+            window.client_surface = 0;
+        }
+        free_surface_allocations(emu, old).hle();
+    }
+
+    let surf = create_gdi_surface_with_format(emu, width, height, bpp).hle();
+    let surface = read_surface_info(emu, surf).hle();
+    emu.hle
+        .set_guest_surface_role(surf, SurfaceRole::WindowClient { hwnd });
+    emu.hle.mark_guest_surface_full_dirty(surface);
+    if let Some(window) = emu.hle.window_mut(hwnd) {
+        window.client_surface = surf;
+    }
     surf
 }
 
-fn draw_framebuffer_glyph_bitmap(
-    emu: &mut Emulator,
-    color: [u8; 4],
-    byte: u8,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    clip: Option<(i32, i32, i32, i32)>,
-) {
-    let Some(rows) = seabios_glyph_8x8(byte) else {
-        draw_framebuffer_glyph_rect(emu, color, x, y, width, height, clip);
+fn free_window_client_surface(emu: &mut Emulator, hwnd: u32) {
+    let surface = emu
+        .hle
+        .window(hwnd)
+        .map(|window| window.client_surface)
+        .unwrap_or(0);
+    if surface == 0 {
         return;
-    };
-    let Some(glyph_clip) = glyph_bounds_clip(x, y, width, height, clip) else {
-        return;
-    };
-    let scale_x = (width / 8).max(1);
-    let scale_y = (height / 8).max(1);
-    for (row_index, row_bits) in rows.iter().enumerate() {
-        for col in 0..8 {
-            if (row_bits & (1 << (7 - col))) == 0 {
-                continue;
-            }
-            draw_framebuffer_glyph_rect(
-                emu,
-                color,
-                x + col * scale_x,
-                y + row_index as i32 * scale_y,
-                scale_x,
-                scale_y,
-                Some(glyph_clip),
-            );
-        }
     }
+    if let Some(window) = emu.hle.window_mut(hwnd) {
+        window.client_surface = 0;
+    }
+    free_surface_allocations(emu, surface).hle();
 }
 
-fn create_gdi_screen_dc(emu: &mut Emulator, hwnd: u32) -> u32 {
+fn create_gdi_client_dc(emu: &mut Emulator, hwnd: u32) -> u32 {
+    if hwnd == 0 || hwnd == HLE_DESKTOP_WINDOW {
+        return emu.hle.create_surface_dc(0);
+    }
     if emu
         .hle
         .window(hwnd)
         .is_some_and(|window| !window.visible)
     {
-        return emu.hle.create_surface_dc(0);
-    }
-    if window_fully_obscured_by_higher_top_level(emu, hwnd) {
         return emu.hle.create_surface_dc(0);
     }
     if emu
@@ -2407,13 +2498,28 @@ fn create_gdi_screen_dc(emu: &mut Emulator, hwnd: u32) -> u32 {
     {
         return emu.hle.create_surface_dc(0);
     }
-    let surf = ensure_gdi_screen_surface(emu);
+    let surf = if emu.hle.window(hwnd).is_some() {
+        ensure_window_client_surface(emu, hwnd)
+    } else {
+        0
+    };
     let hdc = emu.hle.create_surface_dc(surf);
-    let (origin_x, origin_y, _, _) = window_client_area(emu, hwnd);
+    let (screen_origin_x, screen_origin_y, _, _) = window_client_area(emu, hwnd);
+    let (surface_origin_x, surface_origin_y) = top_level_hwnd_for(emu, hwnd)
+        .map(|top| {
+            let (top_x, top_y, _, _) = window_client_area(emu, top);
+            (
+                screen_origin_x.saturating_sub(top_x),
+                screen_origin_y.saturating_sub(top_y),
+            )
+        })
+        .unwrap_or((0, 0));
     if let Some(dc) = emu.hle.gdi_dcs.get_mut(&hdc) {
         dc.hwnd = hwnd;
-        dc.origin_x = origin_x;
-        dc.origin_y = origin_y;
+        dc.origin_x = surface_origin_x;
+        dc.origin_y = surface_origin_y;
+        dc.screen_origin_x = screen_origin_x;
+        dc.screen_origin_y = screen_origin_y;
     }
     hdc
 }
@@ -2425,6 +2531,9 @@ fn present_and_drop_gdi_dc(emu: &mut Emulator, hdc: u32) {
         if dc.surface != 0 {
             let surface = read_surface_info(emu, dc.surface).hle();
             finish_primary_gdi_update(emu, surface).hle();
+            if (surface.caps & DDSCAPS_PRIMARYSURFACE) == 0 {
+                emu.note_present();
+            }
         }
     }
 }

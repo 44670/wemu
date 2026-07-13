@@ -560,6 +560,22 @@ impl Hle {
             .complete_request(request_id, status, transferred, data)
     }
 
+    #[cfg(test)]
+    pub(crate) fn push_completed_vfs_request_for_test(
+        &mut self,
+        request_id: u32,
+        status: u32,
+        transferred: u32,
+        data: Vec<u8>,
+    ) {
+        self.vfs.completed_requests.push(CompletedVfsRequest {
+            id: request_id,
+            status,
+            transferred,
+            data,
+        });
+    }
+
     fn open_virtual_file(&mut self, raw: &str, access: u32, creation: u32) -> VirtualOpen {
         let key = self.guest_path_key(raw);
         let wants_write = (access & 0x4000_0000) != 0;

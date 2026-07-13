@@ -133,6 +133,16 @@ def checked_xy(args):
     return args.x, args.y
 
 
+def parse_u32(value):
+    try:
+        number = int(value, 0)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(f"invalid integer: {value}") from err
+    if number < 0 or number > 0xFFFFFFFF:
+        raise argparse.ArgumentTypeError(f"integer out of u32 range: {value}")
+    return number
+
+
 def decode_inline_journal(script):
     out = []
     escape = False
@@ -247,6 +257,7 @@ def main():
 
     for name in ("move", "down", "up", "click", "rightdown", "rightup", "rightclick"):
         cmd = sub.add_parser(name)
+        cmd.add_argument("--hwnd", type=parse_u32)
         cmd.add_argument("x", type=int)
         cmd.add_argument("y", type=int)
 
@@ -284,7 +295,9 @@ def main():
             line = args.line
         else:
             x, y = checked_xy(args)
-            line = f"{args.command} {x} {y}"
+            hwnd = getattr(args, "hwnd", None)
+            target = f"{hwnd} " if hwnd is not None else ""
+            line = f"{args.command} {target}{x} {y}"
 
         opcode, payload = request(sock, line)
         if args.command == "screenshot":

@@ -5,13 +5,22 @@ use wemu::backend::{BackendEvent, HeadlessBackend};
 use wemu::cpu::Reg;
 use wemu::guest_path::GuestPath;
 use wemu::memory::{GUEST_RAM_BASE, GUEST_RAM_END};
-use wemu::{png, Emulator, Error, Result, StopReason, DEFAULT_FRAME_TIMEOUT_MS};
+use wemu::{Emulator, Error, Result, RunOutcome, StopReason, DEFAULT_RUN_TIMEOUT_MS};
+
+const RUN_TIMEOUT: i32 = 0;
+const RUN_WAITING: i32 = 1;
+const RUN_ASYNC_IO: i32 = 2;
+const RUN_STOP_BASE: i32 = 10;
+const RUN_WAIT_INDEFINITE_MS: u32 = u32::MAX;
 
 struct WasmEmulator {
     emu: Emulator,
     last_error: Vec<u8>,
     last_blob: Vec<u8>,
+    snapshot_json: Vec<u8>,
+    surface_rgba: Vec<u8>,
     last_stop: Option<StopReason>,
+    last_next_wake_ms: u32,
 }
 
 impl WasmEmulator {
@@ -27,7 +36,10 @@ impl WasmEmulator {
             emu,
             last_error: Vec::new(),
             last_blob: Vec::new(),
+            snapshot_json: Vec::new(),
+            surface_rgba: Vec::new(),
             last_stop: None,
+            last_next_wake_ms: RUN_WAIT_INDEFINITE_MS,
         }
     }
 
@@ -320,40 +332,41 @@ pub unsafe extern "C" fn wemu_complete_vfs_request(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn wemu_run_for(handle: u32, instruction_budget: u32) -> i32 {
-    let Some(wasm) = instance_mut(handle) else {
-        return -1;
-    };
-    let result = wasm.emu.run_for(instruction_budget).map(|stop| {
-        wasm.last_stop = stop;
-        stop.map(stop_code).unwrap_or(0)
-    });
-    finish_i32(wasm, result)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn wemu_run_one_frame(handle: u32, input_ptr: u32, input_len: u32) -> i32 {
+pub unsafe extern "C" fn wemu_run(handle: u32, input_ptr: u32, input_len: u32) -> i32 {
     let Some(wasm) = instance_mut(handle) else {
         return -1;
     };
     let result = unsafe {
         (|| -> Result<i32> {
+            wasm.last_next_wake_ms = RUN_WAIT_INDEFINITE_MS;
             let input = read_bytes(input_ptr, input_len)?;
-            let events = decode_frame_input(input)?;
+            let events = decode_run_input(input)?;
             if let Some(stop) = wasm.emu.apply_frontend_events(&events)? {
                 wasm.last_stop = Some(stop);
                 return Ok(stop_code(stop));
             }
-            let outcome = wasm.emu.run_one_frame(DEFAULT_FRAME_TIMEOUT_MS)?;
-            if let wemu::FrameOutcome::Stopped(stop) = outcome {
-                wasm.last_stop = Some(stop);
-                Ok(stop_code(stop))
-            } else {
-                Ok(0)
+            match wasm.emu.run_until_yield(DEFAULT_RUN_TIMEOUT_MS)? {
+                RunOutcome::AsyncIo => Ok(RUN_ASYNC_IO),
+                RunOutcome::Waiting { next_wake_ms } => {
+                    wasm.last_next_wake_ms = next_wake_ms.unwrap_or(RUN_WAIT_INDEFINITE_MS);
+                    Ok(RUN_WAITING)
+                }
+                RunOutcome::Timeout => Ok(RUN_TIMEOUT),
+                RunOutcome::Stopped(stop) => {
+                    wasm.last_stop = Some(stop);
+                    Ok(stop_code(stop))
+                }
             }
         })()
     };
     finish_i32(wasm, result)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wemu_next_wake_ms(handle: u32) -> u32 {
+    instance_mut(handle)
+        .map(|wasm| wasm.last_next_wake_ms)
+        .unwrap_or(RUN_WAIT_INDEFINITE_MS)
 }
 
 #[no_mangle]
@@ -419,44 +432,97 @@ pub unsafe extern "C" fn wemu_screenshot_png(handle: u32) -> i32 {
         return -1;
     };
     let result = (|| -> Result<i32> {
-        wemu::hle::flush_gdi_present_if_pending(&mut wasm.emu)?;
-        let png = png::encode_rgba_png(
-            wasm.emu.backend.width(),
-            wasm.emu.backend.height(),
-            wasm.emu.backend.framebuffer(),
-        )?;
-        wasm.last_blob = png;
+        wasm.last_blob = wasm.emu.screenshot_png()?;
         Ok(0)
     })();
     finish_i32(wasm, result)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn wemu_framebuffer_ptr(handle: u32) -> u32 {
+pub unsafe extern "C" fn wemu_present_generation_lo(handle: u32) -> u32 {
     instance_mut(handle)
-        .map(|wasm| wasm.emu.backend.framebuffer().as_ptr() as usize as u32)
+        .map(|wasm| wemu::hle::presentation_generation(&wasm.emu) as u32)
         .unwrap_or(0)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn wemu_framebuffer_len(handle: u32) -> u32 {
+pub unsafe extern "C" fn wemu_present_generation_hi(handle: u32) -> u32 {
     instance_mut(handle)
-        .map(|wasm| wasm.emu.backend.framebuffer().len() as u32)
+        .map(|wasm| (wemu::hle::presentation_generation(&wasm.emu) >> 32) as u32)
         .unwrap_or(0)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn wemu_width(handle: u32) -> u32 {
+pub unsafe extern "C" fn wemu_snapshot_json_ptr(handle: u32) -> u32 {
+    let Some(wasm) = instance_mut(handle) else {
+        return 0;
+    };
+    wasm.snapshot_json = wemu::hle::presentation_snapshot_json(&wasm.emu);
+    wasm.snapshot_json.as_ptr() as usize as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wemu_snapshot_json_len(handle: u32) -> u32 {
     instance_mut(handle)
-        .map(|wasm| wasm.emu.backend.width())
+        .map(|wasm| wasm.snapshot_json.len() as u32)
         .unwrap_or(0)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn wemu_height(handle: u32) -> u32 {
+pub unsafe extern "C" fn wemu_surface_rgba_rect(
+    handle: u32,
+    surface: u32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> i32 {
+    let Some(wasm) = instance_mut(handle) else {
+        return -1;
+    };
+    let result = wemu::hle::surface_rgba_rect(
+        &wasm.emu,
+        surface,
+        left,
+        top,
+        right,
+        bottom,
+        &mut wasm.surface_rgba,
+    )
+    .map(|()| 0);
+    finish_i32(wasm, result)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wemu_surface_rgba_ptr(handle: u32) -> u32 {
     instance_mut(handle)
-        .map(|wasm| wasm.emu.backend.height())
+        .map(|wasm| wasm.surface_rgba.as_ptr() as usize as u32)
         .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wemu_surface_rgba_len(handle: u32) -> u32 {
+    instance_mut(handle)
+        .map(|wasm| wasm.surface_rgba.len() as u32)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wemu_ack_present(
+    handle: u32,
+    generation_lo: u32,
+    generation_hi: u32,
+) -> i32 {
+    let Some(wasm) = instance_mut(handle) else {
+        return -1;
+    };
+    let generation = ((generation_hi as u64) << 32) | generation_lo as u64;
+    wasm.clear_error();
+    if wemu::hle::ack_present(&mut wasm.emu, generation) {
+        0
+    } else {
+        1
+    }
 }
 
 #[no_mangle]
@@ -623,7 +689,7 @@ unsafe fn read_string(ptr: u32, len: u32) -> Result<String> {
         .map_err(|err| Error::Cli(format!("wasm string is not utf-8: {err}")))
 }
 
-fn decode_frame_input(bytes: &[u8]) -> Result<Vec<BackendEvent>> {
+fn decode_run_input(bytes: &[u8]) -> Result<Vec<BackendEvent>> {
     const RECORD_BYTES: usize = 16;
     const EVENT_QUIT: u32 = 1;
     const EVENT_MOUSE_MOVE: u32 = 2;
@@ -634,10 +700,15 @@ fn decode_frame_input(bytes: &[u8]) -> Result<Vec<BackendEvent>> {
     const EVENT_KEY_DOWN: u32 = 7;
     const EVENT_KEY_UP: u32 = 8;
     const EVENT_TEXT_CHAR: u32 = 9;
+    const EVENT_MOUSE_MOVE_HWND: u32 = 10;
+    const EVENT_MOUSE_DOWN_HWND: u32 = 11;
+    const EVENT_MOUSE_UP_HWND: u32 = 12;
+    const EVENT_MOUSE_RIGHT_DOWN_HWND: u32 = 13;
+    const EVENT_MOUSE_RIGHT_UP_HWND: u32 = 14;
 
     if bytes.len() % RECORD_BYTES != 0 {
         return Err(Error::Cli(format!(
-            "frame input byte length {} is not a multiple of {RECORD_BYTES}",
+            "run input byte length {} is not a multiple of {RECORD_BYTES}",
             bytes.len()
         )));
     }
@@ -646,6 +717,7 @@ fn decode_frame_input(bytes: &[u8]) -> Result<Vec<BackendEvent>> {
         let kind = le_u32(&record[0..4]);
         let a = le_u32(&record[4..8]);
         let b = le_u32(&record[8..12]);
+        let c = le_u32(&record[12..16]);
         let event = match kind {
             EVENT_QUIT => BackendEvent::Quit,
             EVENT_MOUSE_MOVE => BackendEvent::MouseMove { x: a, y: b },
@@ -653,16 +725,41 @@ fn decode_frame_input(bytes: &[u8]) -> Result<Vec<BackendEvent>> {
             EVENT_MOUSE_UP => BackendEvent::MouseButtonUp { x: a, y: b },
             EVENT_MOUSE_RIGHT_DOWN => BackendEvent::MouseRightButtonDown { x: a, y: b },
             EVENT_MOUSE_RIGHT_UP => BackendEvent::MouseRightButtonUp { x: a, y: b },
+            EVENT_MOUSE_MOVE_HWND => BackendEvent::MouseMoveHwnd {
+                hwnd: a,
+                x: b,
+                y: c,
+            },
+            EVENT_MOUSE_DOWN_HWND => BackendEvent::MouseButtonDownHwnd {
+                hwnd: a,
+                x: b,
+                y: c,
+            },
+            EVENT_MOUSE_UP_HWND => BackendEvent::MouseButtonUpHwnd {
+                hwnd: a,
+                x: b,
+                y: c,
+            },
+            EVENT_MOUSE_RIGHT_DOWN_HWND => BackendEvent::MouseRightButtonDownHwnd {
+                hwnd: a,
+                x: b,
+                y: c,
+            },
+            EVENT_MOUSE_RIGHT_UP_HWND => BackendEvent::MouseRightButtonUpHwnd {
+                hwnd: a,
+                x: b,
+                y: c,
+            },
             EVENT_KEY_DOWN => BackendEvent::KeyDown { vk: a },
             EVENT_KEY_UP => BackendEvent::KeyUp { vk: a },
             EVENT_TEXT_CHAR => {
                 let ch = char::from_u32(a)
-                    .ok_or_else(|| Error::Cli(format!("invalid frame text character U+{a:04X}")))?;
+                    .ok_or_else(|| Error::Cli(format!("invalid run text character U+{a:04X}")))?;
                 BackendEvent::Text {
                     text: ch.to_string(),
                 }
             }
-            _ => return Err(Error::Cli(format!("unknown frame input event kind {kind}"))),
+            _ => return Err(Error::Cli(format!("unknown run input event kind {kind}"))),
         };
         events.push(event);
     }
@@ -691,13 +788,69 @@ fn guest_parent_dir(path: &str) -> (char, String) {
 }
 
 fn stop_code(stop: StopReason) -> i32 {
-    match stop {
-        StopReason::ExitProcess(_) => 1,
-        StopReason::MaxInstructions => 2,
-        StopReason::Breakpoint(_) => 3,
-        StopReason::HleBooted(_) => 4,
-        StopReason::CpuHalted => 5,
-        StopReason::FrontendQuit => 6,
-        StopReason::Waiting => 7,
+    RUN_STOP_BASE
+        + match stop {
+            StopReason::ExitProcess(_) => 0,
+            StopReason::MaxInstructions => 1,
+            StopReason::Breakpoint(_) => 2,
+            StopReason::HleBooted(_) => 3,
+            StopReason::CpuHalted => 4,
+            StopReason::FrontendQuit => 5,
+            StopReason::Waiting => 6,
+        }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input_record(kind: u32, a: u32, b: u32, c: u32) -> [u8; 16] {
+        let mut record = [0; 16];
+        record[0..4].copy_from_slice(&kind.to_le_bytes());
+        record[4..8].copy_from_slice(&a.to_le_bytes());
+        record[8..12].copy_from_slice(&b.to_le_bytes());
+        record[12..16].copy_from_slice(&c.to_le_bytes());
+        record
+    }
+
+    #[test]
+    fn decode_run_input_decodes_hwnd_mouse_records() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&input_record(10, 0x0002_0001, 12, 34));
+        bytes.extend_from_slice(&input_record(11, 0x0002_0001, 13, 35));
+        bytes.extend_from_slice(&input_record(12, 0x0002_0001, 14, 36));
+        bytes.extend_from_slice(&input_record(13, 0x0002_0001, 15, 37));
+        bytes.extend_from_slice(&input_record(14, 0x0002_0001, 16, 38));
+
+        assert_eq!(
+            decode_run_input(&bytes).unwrap(),
+            vec![
+                BackendEvent::MouseMoveHwnd {
+                    hwnd: 0x0002_0001,
+                    x: 12,
+                    y: 34,
+                },
+                BackendEvent::MouseButtonDownHwnd {
+                    hwnd: 0x0002_0001,
+                    x: 13,
+                    y: 35,
+                },
+                BackendEvent::MouseButtonUpHwnd {
+                    hwnd: 0x0002_0001,
+                    x: 14,
+                    y: 36,
+                },
+                BackendEvent::MouseRightButtonDownHwnd {
+                    hwnd: 0x0002_0001,
+                    x: 15,
+                    y: 37,
+                },
+                BackendEvent::MouseRightButtonUpHwnd {
+                    hwnd: 0x0002_0001,
+                    x: 16,
+                    y: 38,
+                },
+            ]
+        );
     }
 }

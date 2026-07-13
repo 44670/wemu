@@ -10,6 +10,7 @@ pub const FLAG_TF: u32 = 0x0100;
 pub const FLAG_IF: u32 = 0x0200;
 pub const FLAG_DF: u32 = 0x0400;
 pub const FLAG_OF: u32 = 0x0800;
+const ARITHMETIC_FLAGS: u32 = FLAG_CF | FLAG_PF | FLAG_AF | FLAG_ZF | FLAG_SF | FLAG_OF;
 
 const X87_STATUS_C0: u16 = 1 << 8;
 const X87_STATUS_C1: u16 = 1 << 9;
@@ -133,6 +134,10 @@ impl Cpu {
     #[inline(always)]
     pub fn set_reg(&mut self, reg: Reg, value: u32) {
         self.regs[reg as usize] = value;
+    }
+
+    pub fn set_eflags(&mut self, value: u32) {
+        self.eflags = value | 0x2;
     }
 
     pub fn set_segment_base(&mut self, seg: usize, base: u32) {
@@ -3070,11 +3075,11 @@ impl Cpu {
         let c = carry as u64;
         let wide = (lhs & mask) as u64 + (rhs & mask) as u64 + c;
         let res = (wide as u32) & mask;
-        self.set_szp_flags(res, bits);
-        self.set_flag(FLAG_CF, wide > mask as u64);
-        self.set_flag(FLAG_AF, ((lhs ^ rhs ^ res) & 0x10) != 0);
-        self.set_flag(
-            FLAG_OF,
+        self.set_arithmetic_flags(
+            res,
+            bits,
+            wide > mask as u64,
+            ((lhs ^ rhs ^ res) & 0x10) != 0,
             ((!(lhs ^ rhs) & (lhs ^ res)) & sign_bit(bits)) != 0,
         );
         res
@@ -3086,11 +3091,11 @@ impl Cpu {
         let b = borrow as u32;
         let rhsb = (rhs & mask).wrapping_add(b);
         let res = lhs.wrapping_sub(rhsb) & mask;
-        self.set_szp_flags(res, bits);
-        self.set_flag(FLAG_CF, (lhs & mask) < rhsb);
-        self.set_flag(FLAG_AF, ((lhs ^ rhsb ^ res) & 0x10) != 0);
-        self.set_flag(
-            FLAG_OF,
+        self.set_arithmetic_flags(
+            res,
+            bits,
+            (lhs & mask) < rhsb,
+            ((lhs ^ rhsb ^ res) & 0x10) != 0,
             (((lhs ^ rhsb) & (lhs ^ res)) & sign_bit(bits)) != 0,
         );
         res
@@ -3098,10 +3103,24 @@ impl Cpu {
 
     #[inline(always)]
     fn set_logic_flags(&mut self, res: u32, bits: u32) {
-        self.set_szp_flags(res, bits);
-        self.set_flag(FLAG_CF, false);
-        self.set_flag(FLAG_OF, false);
-        self.set_flag(FLAG_AF, false);
+        self.set_arithmetic_flags(res, bits, false, false, false);
+    }
+
+    #[inline(always)]
+    fn set_arithmetic_flags(
+        &mut self,
+        res: u32,
+        bits: u32,
+        carry: bool,
+        auxiliary: bool,
+        overflow: bool,
+    ) {
+        self.eflags &= !ARITHMETIC_FLAGS;
+        self.eflags |= arithmetic_szp(res, bits);
+        self.eflags |= u32::from(carry) * FLAG_CF;
+        self.eflags |= u32::from(auxiliary) * FLAG_AF;
+        self.eflags |= u32::from(overflow) * FLAG_OF;
+        self.eflags |= 0x2;
     }
 
     #[inline(always)]
@@ -3114,9 +3133,9 @@ impl Cpu {
     #[inline(always)]
     fn set_szp_flags(&mut self, res: u32, bits: u32) {
         let masked = res & width_mask(bits);
-        self.set_flag(FLAG_ZF, masked == 0);
-        self.set_flag(FLAG_SF, (masked & sign_bit(bits)) != 0);
-        self.set_flag(FLAG_PF, (masked as u8).count_ones() % 2 == 0);
+        self.eflags &= !(FLAG_ZF | FLAG_SF | FLAG_PF);
+        self.eflags |= arithmetic_szp(masked, bits);
+        self.eflags |= 0x2;
     }
 
     #[inline(always)]
@@ -3247,6 +3266,14 @@ fn sign_bit(bits: u32) -> u32 {
 }
 
 #[inline(always)]
+fn arithmetic_szp(result: u32, bits: u32) -> u32 {
+    let masked = result & width_mask(bits);
+    u32::from(masked == 0) * FLAG_ZF
+        | u32::from(masked & sign_bit(bits) != 0) * FLAG_SF
+        | u32::from((masked as u8).count_ones() % 2 == 0) * FLAG_PF
+}
+
+#[inline(always)]
 fn mask_width(value: u32, bits: u32) -> u32 {
     value & width_mask(bits)
 }
@@ -3327,6 +3354,65 @@ mod tests {
 
     const CODE: u32 = 0x0001_0000;
     const STACK: u32 = 0x0002_0000;
+
+    #[test]
+    fn combined_arithmetic_flag_write_matches_i386_formulas() {
+        let values = [
+            0,
+            1,
+            0x0f,
+            0x10,
+            0x7f,
+            0x80,
+            0xff,
+            0x7fff,
+            0x8000,
+            0xffff,
+            0x7fff_ffff,
+            0x8000_0000,
+            0xffff_ffff,
+        ];
+        for bits in [8, 16, 32] {
+            let mask = width_mask(bits);
+            for lhs in values {
+                for rhs in values {
+                    for carry in [false, true] {
+                        let mut cpu = Cpu::new();
+                        cpu.eflags |= FLAG_IF | FLAG_DF | FLAG_TF;
+                        let wide = (lhs & mask) as u64 + (rhs & mask) as u64 + u64::from(carry);
+                        let result = wide as u32 & mask;
+                        cpu.add(lhs, rhs, bits, carry);
+                        let expected = arithmetic_szp(result, bits)
+                            | u32::from(wide > mask as u64) * FLAG_CF
+                            | u32::from(((lhs ^ rhs ^ result) & 0x10) != 0) * FLAG_AF
+                            | u32::from(((!(lhs ^ rhs) & (lhs ^ result)) & sign_bit(bits)) != 0)
+                                * FLAG_OF;
+                        assert_eq!(cpu.eflags & ARITHMETIC_FLAGS, expected);
+                        assert_eq!(
+                            cpu.eflags & (FLAG_IF | FLAG_DF | FLAG_TF),
+                            FLAG_IF | FLAG_DF | FLAG_TF
+                        );
+
+                        let mut cpu = Cpu::new();
+                        cpu.eflags |= FLAG_IF | FLAG_DF | FLAG_TF;
+                        let rhsb = (rhs & mask).wrapping_add(u32::from(carry));
+                        let result = lhs.wrapping_sub(rhsb) & mask;
+                        cpu.sub(lhs, rhs, bits, carry);
+                        let expected = arithmetic_szp(result, bits)
+                            | u32::from((lhs & mask) < rhsb) * FLAG_CF
+                            | u32::from(((lhs ^ rhsb ^ result) & 0x10) != 0) * FLAG_AF
+                            | u32::from((((lhs ^ rhsb) & (lhs ^ result)) & sign_bit(bits)) != 0)
+                                * FLAG_OF;
+                        assert_eq!(cpu.eflags & ARITHMETIC_FLAGS, expected);
+                        assert_eq!(
+                            cpu.eflags & (FLAG_IF | FLAG_DF | FLAG_TF),
+                            FLAG_IF | FLAG_DF | FLAG_TF
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn mov_add_ret() {

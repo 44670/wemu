@@ -792,208 +792,6 @@ fn compare_ansi_strings(emu: &Emulator, a: u32, b: u32, ignore_case: bool) -> i3
     0
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-const WIN_FACE: [u8; 4] = [198, 198, 198, 255];
-const WIN_SHADOW: [u8; 4] = [128, 128, 128, 255];
-const WIN_HIGHLIGHT: [u8; 4] = [255, 255, 255, 255];
-const WIN_TEXT: [u8; 4] = [0, 0, 0, 255];
-const WIN_DISABLED_TEXT: [u8; 4] = [128, 128, 128, 255];
-
-
-
-
-fn draw_framebuffer_text_left(
-    emu: &mut Emulator,
-    text: &str,
-    x: i32,
-    y: i32,
-    rect: RectI,
-    color: [u8; 4],
-) {
-    let bytes = narrow_text_bytes(text);
-    if bytes.is_empty() {
-        return;
-    }
-    draw_framebuffer_text_bytes(emu, &bytes, x, y, rect, color);
-}
-
-fn draw_framebuffer_text_right(emu: &mut Emulator, text: &str, rect: RectI, color: [u8; 4]) {
-    let bytes = narrow_text_bytes(text);
-    if bytes.is_empty() {
-        return;
-    }
-    let metrics = hle_dialog_text_metrics();
-    let width = (bytes.len() as i32).saturating_mul(metrics.char_width);
-    let x = rect.right.saturating_sub(width).saturating_sub(5);
-    let y = rect.top + (rect.height().saturating_sub(metrics.height) / 2).max(1);
-    draw_framebuffer_text_bytes(emu, &bytes, x, y, rect, color);
-}
-
-fn draw_framebuffer_text_bytes(
-    emu: &mut Emulator,
-    bytes: &[u8],
-    x: i32,
-    y: i32,
-    rect: RectI,
-    color: [u8; 4],
-) {
-    let metrics = hle_dialog_text_metrics();
-    let clip = Some((rect.left + 2, rect.top + 2, rect.right - 2, rect.bottom - 2));
-    let mut cursor_x = x;
-    let mut glyphs = 0i32;
-    for glyph in gdi_glyphs(bytes, metrics.char_width) {
-        if glyphs != 0 {
-            cursor_x = cursor_x.saturating_add(metrics.extra);
-        }
-        if glyph.visible {
-            draw_framebuffer_glyph_bitmap(
-                emu,
-                color,
-                glyph.byte,
-                cursor_x,
-                y,
-                glyph.width,
-                metrics.height,
-                clip,
-            );
-        }
-        cursor_x = cursor_x.saturating_add(glyph.width);
-        glyphs += 1;
-    }
-}
-
-
-
-
-
-
-fn draw_inset_edge(emu: &mut Emulator, surface: SurfaceInfo, rect: RectI) {
-    draw_rect_outline(emu, surface, rect, 0x8410, 1);
-    let inner = RectI {
-        left: rect.left + 1,
-        top: rect.top + 1,
-        right: rect.right - 1,
-        bottom: rect.bottom - 1,
-    };
-    draw_rect_outline(emu, surface, inner, 0xffff, 1);
-}
-
-
-fn draw_text_center(emu: &mut Emulator, surf: u32, text: &str, rect: RectI, colorref: u32) {
-    let bytes = narrow_text_bytes(text);
-    if bytes.is_empty() {
-        return;
-    }
-    let metrics = hle_dialog_text_metrics();
-    let width = (bytes.len() as i32).saturating_mul(metrics.char_width);
-    let x = rect.left + (rect.width().saturating_sub(width) / 2).max(2);
-    let y = rect.top + (rect.height().saturating_sub(metrics.height) / 2).max(1);
-    draw_text_bytes(emu, surf, &bytes, x, y, rect, colorref);
-}
-
-fn draw_text_right(emu: &mut Emulator, surf: u32, text: &str, rect: RectI, colorref: u32) {
-    let bytes = narrow_text_bytes(text);
-    if bytes.is_empty() {
-        return;
-    }
-    let metrics = hle_dialog_text_metrics();
-    let width = (bytes.len() as i32).saturating_mul(metrics.char_width);
-    let x = rect.right.saturating_sub(width).saturating_sub(5);
-    let y = rect.top + (rect.height().saturating_sub(metrics.height) / 2).max(1);
-    draw_text_bytes(emu, surf, &bytes, x, y, rect, colorref);
-}
-
-fn draw_text_left(
-    emu: &mut Emulator,
-    surf: u32,
-    text: &str,
-    x: i32,
-    y: i32,
-    rect: RectI,
-    colorref: u32,
-) {
-    let bytes = narrow_text_bytes(text);
-    if !bytes.is_empty() {
-        draw_text_bytes(emu, surf, &bytes, x, y, rect, colorref);
-    }
-}
-
-fn draw_text_bytes(
-    emu: &mut Emulator,
-    surf: u32,
-    bytes: &[u8],
-    x: i32,
-    y: i32,
-    rect: RectI,
-    colorref: u32,
-) {
-    draw_gdi_text(
-        emu,
-        GdiDc {
-            surface: surf,
-            hwnd: 0,
-            selected_font: 0,
-            selected_bitmap: 0,
-            selected_brush: 0,
-            selected_pen: 0,
-            selected_palette: 0,
-            rop2: R2_COPYPEN,
-            layout: 0,
-            map_mode: MM_TEXT,
-            text_align: TA_LEFT | TA_TOP,
-            text_extra: 0,
-            text_color: colorref,
-            bk_color: 0x00ff_ffff,
-            bk_mode: 1,
-            origin_x: 0,
-            origin_y: 0,
-            brush_origin_x: 0,
-            brush_origin_y: 0,
-            current_x: 0,
-            current_y: 0,
-        },
-        bytes,
-        x,
-        y,
-        hle_dialog_text_metrics(),
-        Some((rect.left + 2, rect.top + 2, rect.right - 2, rect.bottom - 2)),
-    );
-}
-
-
-fn narrow_text_bytes(text: &str) -> Vec<u8> {
-    text.chars()
-        .map(|ch| if ch.is_ascii() { ch as u8 } else { b'?' })
-        .collect()
-}
-
-
-
-
-
-
-
-
-
-
-
 #[derive(Clone, Copy)]
 struct CreateWindowArgs {
     ex_style: u32,
@@ -1118,6 +916,7 @@ mod tests {
             invalid_rect: None,
             erase_pending: false,
             last_generated_paint_frame: 0,
+            client_surface: 0,
             ddraw_owned: false,
         });
     }
@@ -1577,6 +1376,7 @@ mod tests {
             invalid_rect: None,
             erase_pending: false,
             last_generated_paint_frame: 0,
+            client_surface: 0,
             ddraw_owned: false,
         });
         emu.memory.write_u32(TEST_DATA, 0x0002_0005).unwrap();
@@ -1728,7 +1528,7 @@ mod tests {
     }
 
     #[test]
-    fn older_top_level_screen_dc_is_clipped_by_newer_window() {
+    fn window_client_dc_is_not_clipped_by_newer_window() {
         let mut emu = Emulator::new();
         prepare_hle_stack(&mut emu);
         register_test_window(&mut emu, 0x0002_0001, 0, 0);
@@ -1755,7 +1555,8 @@ mod tests {
         let hdc = emu.cpu.reg(Reg::Eax);
         let dc = gdi_dc_or_default(&emu, hdc);
         assert_ne!(dc.surface, 0);
-        assert!(!gdi_dc_draw_point_visible(&emu, dc, 75, 75));
+        assert_eq!(dc.surface, emu.hle.window(0x0002_0001).unwrap().client_surface);
+        assert!(gdi_dc_draw_point_visible(&emu, dc, 75, 75));
         assert!(gdi_dc_draw_point_visible(&emu, dc, 25, 25));
 
         register_test_window(&mut emu, 0x0002_000d, 0, 0);
@@ -1982,6 +1783,53 @@ mod tests {
             emu.hle.window_background_for_class("ignored", atom),
             0x4000_1234
         );
+    }
+
+    #[test]
+    fn create_window_allocates_client_surface_without_legacy_screen_surface() {
+        let mut emu = Emulator::new();
+        prepare_hle_stack(&mut emu);
+        let class = TEST_DATA;
+        let name = TEST_DATA + 0x80;
+        emu.memory.write_cstr(class, "edit", 16).unwrap();
+        emu.memory.write_cstr(name, "Client", 16).unwrap();
+        write_arg(&mut emu, 0, 0);
+        write_arg(&mut emu, 1, class);
+        write_arg(&mut emu, 2, name);
+        write_arg(&mut emu, 3, WS_VISIBLE | WS_CAPTION);
+        write_arg(&mut emu, 4, 10);
+        write_arg(&mut emu, 5, 20);
+        write_arg(&mut emu, 6, 120);
+        write_arg(&mut emu, 7, 90);
+        write_arg(&mut emu, 8, 0);
+        write_arg(&mut emu, 9, 0);
+        write_arg(&mut emu, 10, 0);
+        write_arg(&mut emu, 11, 0);
+
+        assert_eq!(
+            hle_create_window_ex_a(&mut emu, &dummy_entry(hle_create_window_ex_a)),
+            HleResult::Retn(48)
+        );
+        let hwnd = emu.cpu.reg(Reg::Eax);
+
+        assert_ne!(hwnd, 0);
+        assert_ne!(emu.hle.window(hwnd).unwrap().client_surface, 0);
+    }
+
+    #[test]
+    fn null_get_dc_returns_no_surface_without_legacy_screen_surface() {
+        let mut emu = Emulator::new();
+        prepare_hle_stack(&mut emu);
+        write_arg(&mut emu, 0, 0);
+
+        assert_eq!(
+            hle_get_dc(&mut emu, &dummy_entry(hle_get_dc)),
+            HleResult::Retn(4)
+        );
+        let hdc = emu.cpu.reg(Reg::Eax);
+        let dc = gdi_dc_or_default(&emu, hdc);
+
+        assert_eq!(dc.surface, 0);
     }
 
     #[test]
