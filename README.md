@@ -112,17 +112,21 @@ cargo build --release
 cargo build --release --features sdl2
 ```
 
-Build the browser wasm artifact:
+Build the wasm artifact:
+
+```bash
+cargo build --release --target wasm32-unknown-unknown
+```
+
+In the development checkout, which contains the separately published `web/`
+tree, this convenience command also copies the artifact into the frontend:
 
 ```bash
 ./build-wasm-release.sh
 ```
 
-This copies:
-
-```text
-target/wasm32-unknown-unknown/release/wemu.wasm -> web/wemu.wasm
-```
+The public source snapshot intentionally does not contain `web/`; the hosted
+frontend is published independently.
 
 ## Running
 
@@ -149,7 +153,9 @@ cargo run --release -- \
 
 ## Web Frontend
 
-Build wasm first:
+The `web/` tree is part of the separate frontend deployment and is intentionally
+absent from the public source snapshot. In a development checkout that contains
+it, build wasm first:
 
 ```bash
 ./build-wasm-release.sh
@@ -178,7 +184,7 @@ The Node runner exercises the wasm API without a browser. It uses the same
 
 ```bash
 node tools/wemu-node.mjs \
-  --wasm web/wemu.wasm \
+  --wasm target/wasm32-unknown-unknown/release/wemu.wasm \
   --exe /path/to/game/GAME.EXE \
   --guest-exe 'C:\GAME.EXE' \
   --mount C=/path/to/game \
@@ -206,9 +212,14 @@ cargo test
 python3 tools/verify_hle_abi.py
 cargo check --features sdl2
 cargo check --release --target wasm32-unknown-unknown
+node --check tools/wemu-node.mjs
+```
+
+The development checkout with the separate frontend tree also runs:
+
+```bash
 ./build-wasm-release.sh
 node --check web/wemu.js
-node --check tools/wemu-node.mjs
 ```
 
 
