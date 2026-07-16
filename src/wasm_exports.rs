@@ -705,6 +705,7 @@ fn decode_run_input(bytes: &[u8]) -> Result<Vec<BackendEvent>> {
     const EVENT_MOUSE_UP_HWND: u32 = 12;
     const EVENT_MOUSE_RIGHT_DOWN_HWND: u32 = 13;
     const EVENT_MOUSE_RIGHT_UP_HWND: u32 = 14;
+    const EVENT_MENU_COMMAND: u32 = 15;
 
     if bytes.len() % RECORD_BYTES != 0 {
         return Err(Error::Cli(format!(
@@ -749,6 +750,10 @@ fn decode_run_input(bytes: &[u8]) -> Result<Vec<BackendEvent>> {
                 hwnd: a,
                 x: b,
                 y: c,
+            },
+            EVENT_MENU_COMMAND => BackendEvent::MenuCommand {
+                hwnd: a,
+                command: b,
             },
             EVENT_KEY_DOWN => BackendEvent::KeyDown { vk: a },
             EVENT_KEY_UP => BackendEvent::KeyUp { vk: a },
@@ -821,6 +826,7 @@ mod tests {
         bytes.extend_from_slice(&input_record(12, 0x0002_0001, 14, 36));
         bytes.extend_from_slice(&input_record(13, 0x0002_0001, 15, 37));
         bytes.extend_from_slice(&input_record(14, 0x0002_0001, 16, 38));
+        bytes.extend_from_slice(&input_record(15, 0x0002_0001, 0x1234, 0));
 
         assert_eq!(
             decode_run_input(&bytes).unwrap(),
@@ -849,6 +855,10 @@ mod tests {
                     hwnd: 0x0002_0001,
                     x: 16,
                     y: 38,
+                },
+                BackendEvent::MenuCommand {
+                    hwnd: 0x0002_0001,
+                    command: 0x1234,
                 },
             ]
         );

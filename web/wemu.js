@@ -48,6 +48,7 @@ const RUN_EVENT_MOUSE_DOWN_HWND = 11;
 const RUN_EVENT_MOUSE_UP_HWND = 12;
 const RUN_EVENT_MOUSE_RIGHT_DOWN_HWND = 13;
 const RUN_EVENT_MOUSE_RIGHT_UP_HWND = 14;
+const RUN_EVENT_MENU_COMMAND = 15;
 const WS_THICKFRAME = 0x0004_0000;
 const WS_DLGFRAME = 0x0040_0000;
 const WS_BORDER = 0x0080_0000;
@@ -608,6 +609,10 @@ class Wemu {
     this.queueRunInput(RUN_EVENT_MOUSE_RIGHT_UP_HWND, hwnd, x, y);
   }
 
+  menuCommand(hwnd, command) {
+    this.queueRunInput(RUN_EVENT_MENU_COMMAND, hwnd, command);
+  }
+
   keyDown(vk) {
     this.queueRunInput(RUN_EVENT_KEY_DOWN, vk);
   }
@@ -846,6 +851,8 @@ const els = {
 };
 
 const desktopWindows = new Map();
+const suppressedMenuKeyups = new Set();
+let popupMenuState = null;
 let runtime = null;
 let running = false;
 let runTimer = 0;
@@ -1766,6 +1773,7 @@ function renderSnapshotFrame() {
     live.add(window.hwnd);
     const state = ensureDesktopWindow(window);
     updateDesktopWindow(state, window, surface, layout);
+    state.element.classList.toggle("wemu-window-active", window.hwnd === snapshot.active_hwnd);
   }
   for (const [hwnd, state] of desktopWindows) {
     if (!live.has(hwnd)) {
@@ -1773,6 +1781,7 @@ function renderSnapshotFrame() {
       desktopWindows.delete(hwnd);
     }
   }
+  updatePopupMenu(snapshot.popup_menu, layout);
   runtime.ackSnapshot(snapshot);
 }
 
@@ -1848,18 +1857,26 @@ function ensureDesktopWindow(window) {
 
   const body = document.createElement("div");
   body.className = "window-body";
+  const menuBar = document.createElement("ul");
+  menuBar.className = "wemu-menu-bar";
+  menuBar.setAttribute("role", "menubar");
+  menuBar.addEventListener("click", (event) => handleMenuClick(state, event));
+  menuBar.addEventListener("pointerover", (event) => handleMenuPointerOver(state, event));
+  menuBar.addEventListener("keydown", (event) => handleMenuKeyDown(state, event));
   const canvas = document.createElement("canvas");
   canvas.className = "window-client-canvas";
   canvas.dataset.hwnd = String(window.hwnd);
   const context = canvas.getContext("2d", { alpha: false });
   body.append(canvas);
-  element.append(titleBar, body);
+  element.append(titleBar, menuBar, body);
   els.desktop.append(element);
 
   state = {
     hwnd: window.hwnd,
     element,
     titleText,
+    menuBar,
+    menuSignature: "",
     canvas,
     context,
     surface: 0,
@@ -1888,6 +1905,7 @@ function updateDesktopWindow(state, window, surface, layout) {
   state.element.style.top = `${layout.offsetY + ((window.rect.top | 0) - layout.originY) * layout.scale}px`;
   state.element.style.zIndex = String((window.z | 0) + 1);
   state.titleText.textContent = window.title || window.class_name || `HWND ${window.hwnd.toString(16)}`;
+  updateWindowMenu(state, window.menu || []);
   if (state.surface !== surface.handle || state.width !== surface.width || state.height !== surface.height) {
     state.surface = surface.handle;
     state.width = surface.width;
@@ -1899,6 +1917,7 @@ function updateDesktopWindow(state, window, surface, layout) {
   }
   state.canvas.style.width = `${Math.max(1, state.width * layout.scale)}px`;
   state.canvas.style.height = `${Math.max(1, state.height * layout.scale)}px`;
+  state.menuBar.style.width = `${Math.max(1, state.width * layout.scale)}px`;
 
   const topWindowDirty = Boolean(surface.dirty_rects && surface.dirty_rects.length);
   if (!state.initialized || topWindowDirty) {
@@ -1913,6 +1932,293 @@ function updateDesktopWindow(state, window, surface, layout) {
     }
   }
   state.initialized = true;
+}
+
+function menuTextParts(rawText) {
+  const [rawLabel = "", ...shortcutParts] = String(rawText || "").split("\t");
+  let label = "";
+  let accessKey = "";
+  let accessIndex = -1;
+  for (let i = 0; i < rawLabel.length; i += 1) {
+    if (rawLabel[i] !== "&") {
+      label += rawLabel[i];
+      continue;
+    }
+    if (rawLabel[i + 1] === "&") {
+      label += "&";
+      i += 1;
+    } else if (i + 1 < rawLabel.length) {
+      if (!accessKey) {
+        accessKey = rawLabel[i + 1].toLocaleLowerCase();
+        accessIndex = label.length;
+      }
+    }
+  }
+  return { label, shortcut: shortcutParts.join("\t"), accessKey, accessIndex };
+}
+
+function createMenuItems(items, root = false) {
+  const fragment = document.createDocumentFragment();
+  for (const item of items) {
+    const row = document.createElement("li");
+    if (item.separator) {
+      row.className = "wemu-menu-separator";
+      row.setAttribute("role", "separator");
+      fragment.append(row);
+      continue;
+    }
+    row.className = "wemu-menu-item";
+    const children = Array.isArray(item.items) ? item.items : [];
+    const button = document.createElement("button");
+    const parts = menuTextParts(item.text);
+    button.type = "button";
+    button.className = "wemu-menu-button";
+    button.tabIndex = root ? 0 : -1;
+    button.disabled = !item.enabled;
+    button.dataset.command = String(item.id >>> 0);
+    button.dataset.accessKey = parts.accessKey;
+    button.setAttribute("role", root ? "menuitem" : (item.checked ? "menuitemcheckbox" : "menuitem"));
+    if (item.checked) {
+      button.setAttribute("aria-checked", "true");
+      row.classList.add("checked");
+    }
+    const label = document.createElement("span");
+    label.className = "wemu-menu-label";
+    if (parts.accessIndex >= 0) {
+      label.append(document.createTextNode(parts.label.slice(0, parts.accessIndex)));
+      const access = document.createElement("span");
+      access.className = "wemu-menu-access";
+      access.textContent = parts.label[parts.accessIndex];
+      label.append(access, document.createTextNode(parts.label.slice(parts.accessIndex + 1)));
+    } else {
+      label.textContent = parts.label;
+    }
+    button.append(label);
+    if (parts.shortcut) {
+      const shortcut = document.createElement("span");
+      shortcut.className = "wemu-menu-shortcut";
+      shortcut.textContent = parts.shortcut;
+      button.append(shortcut);
+    }
+    if (children.length) {
+      row.classList.add("has-submenu");
+      button.dataset.submenu = "1";
+      button.setAttribute("aria-haspopup", "menu");
+      button.setAttribute("aria-expanded", "false");
+      const submenu = document.createElement("ul");
+      submenu.className = "wemu-submenu";
+      submenu.setAttribute("role", "menu");
+      submenu.append(createMenuItems(children));
+      row.append(button, submenu);
+    } else {
+      row.append(button);
+    }
+    fragment.append(row);
+  }
+  return fragment;
+}
+
+function updateWindowMenu(state, items) {
+  const signature = JSON.stringify(items);
+  if (state.menuSignature === signature) {
+    return;
+  }
+  state.menuSignature = signature;
+  state.menuBar.replaceChildren(createMenuItems(items, true));
+  state.menuBar.hidden = items.length === 0;
+  state.element.classList.toggle("has-menu", items.length !== 0);
+}
+
+function closeWindowMenu(state) {
+  state.element.classList.remove("wemu-menu-active");
+  for (const row of state.menuBar.querySelectorAll(".open")) {
+    row.classList.remove("open");
+    row.querySelector(":scope > .wemu-menu-button")?.setAttribute("aria-expanded", "false");
+  }
+  if (state.popup) {
+    state.menuBar.hidden = true;
+  }
+}
+
+function openMenuRow(state, row) {
+  const parent = row.parentElement;
+  for (const sibling of parent?.children || []) {
+    if (sibling !== row && sibling.classList?.contains("open")) {
+      sibling.classList.remove("open");
+      sibling.querySelector(":scope > .wemu-menu-button")?.setAttribute("aria-expanded", "false");
+    }
+  }
+  state.element.classList.add("wemu-menu-active");
+  row.classList.add("open");
+  row.querySelector(":scope > .wemu-menu-button")?.setAttribute("aria-expanded", "true");
+}
+
+function handleMenuClick(state, event) {
+  const button = event.target.closest(".wemu-menu-button");
+  if (!button || button.disabled) {
+    return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  const row = button.closest(".wemu-menu-item");
+  if (button.dataset.submenu) {
+    if (row.classList.contains("open")) {
+      closeWindowMenu(state);
+    } else {
+      openMenuRow(state, row);
+    }
+    return;
+  }
+  const command = Number(button.dataset.command || 0) >>> 0;
+  if (command) {
+    runtime?.menuCommand(state.hwnd, command);
+    scheduleRun();
+  }
+  closeWindowMenu(state);
+  focusScreen();
+}
+
+function handleMenuPointerOver(state, event) {
+  if (!state.element.classList.contains("wemu-menu-active")) {
+    return;
+  }
+  const button = event.target.closest(".wemu-menu-button[data-submenu]");
+  if (button && !button.disabled) {
+    openMenuRow(state, button.closest(".wemu-menu-item"));
+  }
+}
+
+function focusFirstMenuItem(row) {
+  const button = row.querySelector(".wemu-submenu .wemu-menu-button:not(:disabled)");
+  button?.focus({ preventScroll: true });
+}
+
+function handleMenuKeyDown(state, event) {
+  const button = event.target.closest(".wemu-menu-button");
+  if (!button) {
+    return;
+  }
+  const row = button.closest(".wemu-menu-item");
+  const list = row.parentElement;
+  const buttons = Array.from(list.children)
+    .map((child) => child.querySelector(":scope > .wemu-menu-button:not(:disabled)"))
+    .filter(Boolean);
+  const index = buttons.indexOf(button);
+  const horizontalRoot = list === state.menuBar && !state.popup;
+  const focusSibling = (offset) => {
+    const next = buttons[(index + offset + buttons.length) % buttons.length];
+    next?.focus({ preventScroll: true });
+    if (horizontalRoot && state.element.classList.contains("wemu-menu-active")) {
+      openMenuRow(state, next.closest(".wemu-menu-item"));
+    }
+  };
+  if (event.key === "Escape") {
+    closeWindowMenu(state);
+    button.focus({ preventScroll: true });
+  } else if (event.key === "Enter" || event.key === " " || event.key === "ArrowDown") {
+    if (button.dataset.submenu) {
+      openMenuRow(state, row);
+      focusFirstMenuItem(row);
+    } else if (event.key === "ArrowDown" && !horizontalRoot) {
+      focusSibling(1);
+    } else if (event.key !== "ArrowDown") {
+      button.click();
+    }
+  } else if (event.key === "ArrowUp" && !horizontalRoot) {
+    focusSibling(-1);
+  } else if (event.key === "ArrowRight") {
+    if (button.dataset.submenu && !horizontalRoot) {
+      openMenuRow(state, row);
+      focusFirstMenuItem(row);
+    } else {
+      focusSibling(1);
+    }
+  } else if (event.key === "ArrowLeft") {
+    if (!horizontalRoot && !state.popup) {
+      const parentButton = list.parentElement?.querySelector(":scope > .wemu-menu-button");
+      list.parentElement?.classList.remove("open");
+      parentButton?.focus({ preventScroll: true });
+    } else {
+      focusSibling(-1);
+    }
+  } else if (event.key.length === 1) {
+    const match = buttons.find((candidate) => candidate.dataset.accessKey === event.key.toLocaleLowerCase());
+    if (!match) {
+      return;
+    }
+    if (match.dataset.submenu) {
+      openMenuRow(state, match.closest(".wemu-menu-item"));
+      focusFirstMenuItem(match.closest(".wemu-menu-item"));
+    } else {
+      match.click();
+    }
+  } else {
+    return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+}
+
+function handleDesktopMenuAccessKey(event) {
+  const state = Array.from(desktopWindows.values()).find((entry) =>
+    entry.element.classList.contains("wemu-window-active") && !entry.menuBar.hidden
+  );
+  if (!state) {
+    return false;
+  }
+  const rootButtons = Array.from(state.menuBar.children)
+    .map((row) => row.querySelector(":scope > .wemu-menu-button:not(:disabled)"))
+    .filter(Boolean);
+  if (event.key === "F10" || (event.key === "Alt" && !event.repeat)) {
+    rootButtons[0]?.focus({ preventScroll: true });
+    return rootButtons.length !== 0;
+  }
+  if (event.altKey && event.key.length === 1) {
+    const button = rootButtons.find((candidate) =>
+      candidate.dataset.accessKey === event.key.toLocaleLowerCase()
+    );
+    if (button) {
+      openMenuRow(state, button.closest(".wemu-menu-item"));
+      focusFirstMenuItem(button.closest(".wemu-menu-item"));
+      return true;
+    }
+  }
+  return false;
+}
+
+function updatePopupMenu(popup, layout) {
+  if (!popup || !popup.items?.length) {
+    popupMenuState?.element.remove();
+    popupMenuState = null;
+    return;
+  }
+  const signature = JSON.stringify(popup);
+  if (!popupMenuState) {
+    const element = document.createElement("ul");
+    element.className = "wemu-submenu wemu-popup-menu";
+    element.setAttribute("role", "menu");
+    popupMenuState = {
+      hwnd: popup.owner,
+      element,
+      menuBar: element,
+      menuSignature: "",
+      popup: true,
+    };
+    element.addEventListener("click", (event) => handleMenuClick(popupMenuState, event));
+    element.addEventListener("pointerover", (event) => handleMenuPointerOver(popupMenuState, event));
+    element.addEventListener("keydown", (event) => handleMenuKeyDown(popupMenuState, event));
+    els.desktop.append(element);
+  }
+  const state = popupMenuState;
+  state.hwnd = popup.owner;
+  state.element.hidden = false;
+  state.element.style.left = `${layout.offsetX + ((popup.rect.left | 0) - layout.originX) * layout.scale}px`;
+  state.element.style.top = `${layout.offsetY + ((popup.rect.top | 0) - layout.originY) * layout.scale}px`;
+  if (state.menuSignature !== signature) {
+    state.menuSignature = signature;
+    state.element.replaceChildren(createMenuItems(popup.items));
+    state.element.querySelector(".wemu-menu-button:not(:disabled)")?.setAttribute("tabindex", "0");
+  }
 }
 
 function refreshStats() {
@@ -2184,6 +2490,19 @@ els.exeDialog.addEventListener("cancel", (event) => {
   finishExeChoice(null);
 });
 els.desktop?.addEventListener("contextmenu", (event) => event.preventDefault());
+document.addEventListener("pointerdown", (event) => {
+  for (const state of desktopWindows.values()) {
+    if (!state.menuBar.contains(event.target)) {
+      closeWindowMenu(state);
+    }
+  }
+  if (popupMenuState && !popupMenuState.menuBar.contains(event.target)) {
+    const owner = popupMenuState.hwnd;
+    closeWindowMenu(popupMenuState);
+    runtime?.menuCommand(owner, 0);
+    scheduleRun();
+  }
+}, true);
 els.desktop?.addEventListener("pointermove", (event) => {
   if (!runtime || event.isPrimary === false || pointerHandledByTouchEvents(event)) {
     return;
@@ -2416,6 +2735,12 @@ els.desktop?.addEventListener("keydown", (event) => {
   if (!runtime) {
     return;
   }
+  if (handleDesktopMenuAccessKey(event)) {
+    suppressedMenuKeyups.add(event.code);
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  }
   const vk = eventKeyToVk(event.key);
   if (vk === null) {
     return;
@@ -2430,6 +2755,11 @@ els.desktop?.addEventListener("keydown", (event) => {
 });
 els.desktop?.addEventListener("keyup", (event) => {
   if (!runtime) {
+    return;
+  }
+  if (suppressedMenuKeyups.delete(event.code)) {
+    event.preventDefault();
+    event.stopPropagation();
     return;
   }
   const vk = eventKeyToVk(event.key);

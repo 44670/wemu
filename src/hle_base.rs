@@ -803,6 +803,7 @@ struct HleMenuItem {
     submenu: u32,
     separator: bool,
     enabled: bool,
+    checked: bool,
 }
 
 #[derive(Clone)]
@@ -820,6 +821,7 @@ struct HleAccelerator {
 #[derive(Clone)]
 struct HlePopupMenu {
     owner: u32,
+    menu: u32,
     items: Vec<HlePopupMenuItem>,
 }
 
@@ -1890,6 +1892,57 @@ impl Hle {
         self.post_mouse_button_up(x, y);
     }
 
+    /// Queue a frontend-selected leaf menu item as a Win32 WM_COMMAND.
+    pub fn post_menu_command(&mut self, hwnd: u32, command: u32) {
+        let popup_menu = self
+            .active_popup_menu
+            .as_ref()
+            .filter(|popup| popup.owner == hwnd)
+            .map(|popup| popup.menu);
+        if command == 0 {
+            if popup_menu.is_some() {
+                self.active_popup_menu = None;
+                self.mark_hle_windows_dirty();
+            }
+            return;
+        }
+        let attached = self.window(hwnd).is_some_and(|window| {
+            self.window_menu_handle(window)
+                .is_some_and(|menu| self.menu_contains_enabled_command(menu, command, 0))
+        });
+        let popup = popup_menu
+            .is_some_and(|menu| self.menu_contains_enabled_command(menu, command, 0));
+        if !attached && !popup {
+            return;
+        }
+        if popup {
+            self.active_popup_menu = None;
+            self.mark_hle_windows_dirty();
+        }
+        let message = Message {
+            hwnd,
+            msg: 0x0111,
+            wparam: command,
+            lparam: 0,
+        };
+        self.app_messages.push(message);
+        self.note_queued_message("frontend-menu-command", message);
+    }
+
+    fn menu_contains_enabled_command(&self, menu: u32, command: u32, depth: usize) -> bool {
+        if depth >= 16 {
+            return false;
+        }
+        self.menu(menu).is_some_and(|menu| {
+            menu.items.iter().any(|item| {
+                (!item.separator && item.enabled && item.submenu == 0 && item.id == command)
+                    || (item.submenu != 0
+                        && item.enabled
+                        && self.menu_contains_enabled_command(item.submenu, command, depth + 1))
+            })
+        })
+    }
+
     pub fn post_text(&mut self, text: &str) {
         for ch in text.chars() {
             self.post_char(ch as u32);
@@ -2159,9 +2212,11 @@ impl Hle {
     }
 
     fn menu_bar_height_for_window(&self, window: &HleWindow) -> i32 {
-        self.menu_bar_rect_for_window(window)
-            .map(|rect| rect.bottom.saturating_sub(rect.top))
-            .unwrap_or(0)
+        if self.window_menu_handle(window).is_some() {
+            MENU_BAR_HEIGHT
+        } else {
+            0
+        }
     }
 
     fn window_menu_handle(&self, window: &HleWindow) -> Option<u32> {
@@ -4622,7 +4677,8 @@ fn callback_for_known(name: &str) -> Option<HleCallback> {
         "wvsprintfA" => hle_wvsprintf_a,
         "wsprintfA" => hle_wsprintf_a,
         "wsprintfW" => hle_wsprintf_w,
-        "EnableMenuItem" | "CheckMenuItem" => hle_ret_ok_12,
+        "EnableMenuItem" => hle_enable_menu_item,
+        "CheckMenuItem" => hle_check_menu_item,
         "DragAcceptFiles" => hle_ret_ok_8,
         "DestroyAcceleratorTable" | "DestroyCursor" | "DragFinish" | "IsClipboardFormatAvailable"
         | "SetCursor" => hle_ret_ok_4,
@@ -4993,7 +5049,7 @@ mod hle_base_tests {
         mouse_lparam, presentation_generation, presentation_snapshot, FileBackend, FileReadResult,
         FileWriteResult, Handle, Hle, HleControlKind, HleDelayTarget, HleEntry, HleMenu,
         HleMenuItem, HlePopupMenu, HlePopupMenuItem, HleResult, HleWindow, VirtualOpen,
-        WindowRect, DIALOG_BORDER, DIALOG_TITLE_HEIGHT, WS_CAPTION,
+        WindowRect, DIALOG_BORDER, DIALOG_TITLE_HEIGHT, MENU_BAR_HEIGHT, WS_CAPTION,
     };
     use crate::Emulator;
     use crate::memory::{Memory, PagePerm};
@@ -5365,6 +5421,7 @@ mod hle_base_tests {
         let mut hle = Hle::new();
         hle.active_popup_menu = Some(HlePopupMenu {
             owner: 0x0002_0001,
+            menu: 0,
             items: vec![HlePopupMenuItem {
                 id: 0x9c68,
                 submenu: 0,
@@ -5424,6 +5481,7 @@ mod hle_base_tests {
                 submenu: 0,
                 separator: false,
                 enabled: true,
+                checked: false,
             }],
         });
         let mut window = test_window(
@@ -5445,9 +5503,97 @@ mod hle_base_tests {
 
         assert_eq!(
             hle.menu_bar_height_for_window(hle.window(0x0002_0001).unwrap()),
-            0
+            MENU_BAR_HEIGHT
         );
         assert!(!hle.is_menu_bar_at(x, y));
+    }
+
+    #[test]
+    fn frontend_menu_command_validates_nested_enabled_leaf() {
+        let mut hle = Hle::new();
+        let submenu = hle.alloc_menu_handle(HleMenu {
+            items: vec![
+                HleMenuItem {
+                    id: 0x1234,
+                    text: "Open".to_string(),
+                    submenu: 0,
+                    separator: false,
+                    enabled: true,
+                    checked: false,
+                },
+                HleMenuItem {
+                    id: 0x1235,
+                    text: "Disabled".to_string(),
+                    submenu: 0,
+                    separator: false,
+                    enabled: false,
+                    checked: false,
+                },
+            ],
+        });
+        let menu = hle.alloc_menu_handle(HleMenu {
+            items: vec![HleMenuItem {
+                id: 0,
+                text: "File".to_string(),
+                submenu,
+                separator: false,
+                enabled: true,
+                checked: false,
+            }],
+        });
+        let mut window = test_window(
+            0x0002_0001,
+            0,
+            WindowRect {
+                left: 0,
+                top: 0,
+                right: 320,
+                bottom: 240,
+            },
+            WS_CAPTION,
+        );
+        window.id = menu;
+        hle.register_window(window);
+
+        hle.post_menu_command(0x0002_0001, 0x1235);
+        hle.post_menu_command(0x0002_0001, 0x9999);
+        assert!(hle.app_messages.is_empty());
+
+        hle.post_menu_command(0x0002_0001, 0x1234);
+        assert_eq!(hle.app_messages.len(), 1);
+        assert_eq!(hle.app_messages[0].hwnd, 0x0002_0001);
+        assert_eq!(hle.app_messages[0].msg, 0x0111);
+        assert_eq!(hle.app_messages[0].wparam, 0x1234);
+    }
+
+    #[test]
+    fn frontend_popup_command_and_dismissal_clear_tracked_popup() {
+        let mut hle = Hle::new();
+        let menu = hle.alloc_menu_handle(HleMenu {
+            items: vec![HleMenuItem {
+                id: 77,
+                text: "Popup command".to_string(),
+                submenu: 0,
+                separator: false,
+                enabled: true,
+                checked: false,
+            }],
+        });
+        let popup = || HlePopupMenu {
+            owner: 0x0002_0001,
+            menu,
+            items: Vec::new(),
+        };
+        hle.active_popup_menu = Some(popup());
+
+        hle.post_menu_command(0x0002_0001, 77);
+        assert!(hle.active_popup_menu.is_none());
+        assert_eq!(hle.app_messages[0].wparam, 77);
+
+        hle.active_popup_menu = Some(popup());
+        hle.post_menu_command(0x0002_0001, 0);
+        assert!(hle.active_popup_menu.is_none());
+        assert_eq!(hle.app_messages.len(), 1);
     }
 
     #[test]

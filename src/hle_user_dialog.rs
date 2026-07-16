@@ -469,6 +469,55 @@ fn hle_remove_menu(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     HleResult::Retn(12)
 }
 
+// UINT EnableMenuItem(HMENU menu, UINT item, UINT flags)
+// Update a tracked item and return its previous enabled/disabled state.
+fn hle_enable_menu_item(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    const MF_GRAYED: u32 = 0x0001;
+    const MF_DISABLED: u32 = 0x0002;
+    let menu = arg(emu, 0);
+    let item = arg(emu, 1);
+    let flags = arg(emu, 2);
+    let result = menu_item_mut(&mut emu.hle, menu, item, flags).map(|entry| {
+        let previous = if entry.enabled { 0 } else { MF_DISABLED };
+        entry.enabled = (flags & (MF_GRAYED | MF_DISABLED)) == 0;
+        previous
+    });
+    if result.is_some() {
+        emu.hle.mark_hle_windows_dirty();
+    }
+    ret(emu, result.unwrap_or(u32::MAX));
+    HleResult::Retn(12)
+}
+
+// DWORD CheckMenuItem(HMENU menu, UINT item, UINT flags)
+// Update a tracked check mark and return its previous checked state.
+fn hle_check_menu_item(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    const MF_CHECKED: u32 = 0x0008;
+    let menu = arg(emu, 0);
+    let item = arg(emu, 1);
+    let flags = arg(emu, 2);
+    let result = menu_item_mut(&mut emu.hle, menu, item, flags).map(|entry| {
+        let previous = if entry.checked { MF_CHECKED } else { 0 };
+        entry.checked = (flags & MF_CHECKED) != 0;
+        previous
+    });
+    if result.is_some() {
+        emu.hle.mark_hle_windows_dirty();
+    }
+    ret(emu, result.unwrap_or(u32::MAX));
+    HleResult::Retn(12)
+}
+
+fn menu_item_mut(hle: &mut Hle, menu: u32, item: u32, flags: u32) -> Option<&mut HleMenuItem> {
+    const MF_BYPOSITION: u32 = 0x0400;
+    let menu = hle.menus.get_mut(&menu)?;
+    if (flags & MF_BYPOSITION) != 0 {
+        menu.items.get_mut(item as usize)
+    } else {
+        menu.items.iter_mut().find(|entry| entry.id == item)
+    }
+}
+
 // HWND CreateStatusWindowW(LONG style, LPCWSTR text, HWND parent, UINT id)
 // Return a fake child status-bar handle.
 fn hle_create_status_window_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
@@ -889,7 +938,8 @@ fn build_popup_menu_from_hle(
     const CHECK_WIDTH: i32 = 16;
     const ARROW_WIDTH: i32 = 14;
 
-    let menu = hle.menu(menu)?;
+    let menu_handle = menu;
+    let menu = hle.menu(menu_handle)?;
     let mut width = MIN_WIDTH;
     for item in &menu.items {
         if item.separator {
@@ -935,6 +985,7 @@ fn build_popup_menu_from_hle(
     }
     Some(HlePopupMenu {
         owner,
+        menu: menu_handle,
         items: popup_items,
     })
 }
@@ -964,19 +1015,22 @@ fn menu_display_text(text: &str) -> String {
 fn remove_menu_item(emu: &mut Emulator, menu: u32, position: u32, flags: u32) -> bool {
     const MF_BYPOSITION: u32 = 0x0400;
 
-    let Some(menu) = emu.hle.menus.get_mut(&menu) else {
-        return false;
-    };
-    let index = if (flags & MF_BYPOSITION) != 0 {
-        ((position as usize) < menu.items.len()).then_some(position as usize)
-    } else {
-        menu.items.iter().position(|item| item.id == position)
-    };
-    let Some(index) = index else {
-        return false;
-    };
-    menu.items.remove(index);
+    {
+        let Some(menu) = emu.hle.menus.get_mut(&menu) else {
+            return false;
+        };
+        let index = if (flags & MF_BYPOSITION) != 0 {
+            ((position as usize) < menu.items.len()).then_some(position as usize)
+        } else {
+            menu.items.iter().position(|item| item.id == position)
+        };
+        let Some(index) = index else {
+            return false;
+        };
+        menu.items.remove(index);
+    }
     emu.hle.active_popup_menu = None;
+    emu.hle.mark_hle_windows_dirty();
     true
 }
 
@@ -1062,6 +1116,7 @@ fn parse_standard_menu_items(emu: &mut Emulator, r: &mut TemplateReader) -> Opti
             submenu,
             separator,
             enabled: (flags & (MF_GRAYED | MF_DISABLED)) == 0,
+            checked: (flags & 0x0008) != 0,
         });
         if is_end {
             break;

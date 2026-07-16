@@ -77,6 +77,7 @@ pub enum BackendEvent {
     MouseButtonUpHwnd { hwnd: u32, x: u32, y: u32 },
     MouseRightButtonDownHwnd { hwnd: u32, x: u32, y: u32 },
     MouseRightButtonUpHwnd { hwnd: u32, x: u32, y: u32 },
+    MenuCommand { hwnd: u32, command: u32 },
     KeyDown { vk: u32 },
     KeyUp { vk: u32 },
     TextInput { text: String },

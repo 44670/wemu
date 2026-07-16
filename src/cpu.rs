@@ -82,11 +82,63 @@ pub enum StepOutcome {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Prefixes {
-    op16: bool,
-    addr16: bool,
-    rep: Option<RepPrefix>,
-    seg: Option<usize>,
+struct Prefixes(u8);
+
+impl Prefixes {
+    const OP16: u8 = 1 << 0;
+    const ADDR16: u8 = 1 << 1;
+    const REP_SHIFT: u32 = 2;
+    const REP_MASK: u8 = 0b11 << Self::REP_SHIFT;
+    const SEG_PRESENT: u8 = 1 << 4;
+    const SEG_SHIFT: u32 = 5;
+
+    #[inline(always)]
+    fn op16(self) -> bool {
+        self.0 & Self::OP16 != 0
+    }
+
+    #[inline(always)]
+    fn addr16(self) -> bool {
+        self.0 & Self::ADDR16 != 0
+    }
+
+    #[inline(always)]
+    fn rep(self) -> Option<RepPrefix> {
+        match (self.0 & Self::REP_MASK) >> Self::REP_SHIFT {
+            1 => Some(RepPrefix::Repe),
+            2 => Some(RepPrefix::Repne),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn seg(self) -> Option<usize> {
+        (self.0 & Self::SEG_PRESENT != 0).then_some(((self.0 >> Self::SEG_SHIFT) & 7) as usize)
+    }
+
+    #[inline(always)]
+    fn set_op16(&mut self) {
+        self.0 |= Self::OP16;
+    }
+
+    #[inline(always)]
+    fn set_addr16(&mut self) {
+        self.0 |= Self::ADDR16;
+    }
+
+    #[inline(always)]
+    fn set_rep(&mut self, rep: RepPrefix) {
+        let value = match rep {
+            RepPrefix::Repe => 1,
+            RepPrefix::Repne => 2,
+        };
+        self.0 = (self.0 & !Self::REP_MASK) | (value << Self::REP_SHIFT);
+    }
+
+    #[inline(always)]
+    fn set_seg(&mut self, seg: u8) {
+        self.0 = (self.0 & 0x0f) | Self::SEG_PRESENT | ((seg & 7) << Self::SEG_SHIFT);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +210,7 @@ impl Cpu {
         }
     }
 
+    #[inline(always)]
     pub fn step(&mut self, mem: &mut Memory) -> Result<StepOutcome> {
         let mut prefixes = Prefixes::default();
         let start_eip = self.eip;
@@ -165,25 +218,25 @@ impl Cpu {
             let b = self.fetch_u8(mem)?;
             match b {
                 // Operand-size override selects 16-bit operands in this 32-bit emulator.
-                0x66 => prefixes.op16 = true,
+                0x66 => prefixes.set_op16(),
                 // Address-size override is recorded and rejected when decoding ModR/M.
-                0x67 => prefixes.addr16 = true,
+                0x67 => prefixes.set_addr16(),
                 // REPNE/REPNZ controls repeated CMPS/SCAS string comparisons.
-                0xf2 => prefixes.rep = Some(RepPrefix::Repne),
+                0xf2 => prefixes.set_rep(RepPrefix::Repne),
                 // REP/REPE/REPZ controls repeated string operations.
-                0xf3 => prefixes.rep = Some(RepPrefix::Repe),
+                0xf3 => prefixes.set_rep(RepPrefix::Repe),
                 // ES segment override.
-                0x26 => prefixes.seg = Some(0),
+                0x26 => prefixes.set_seg(0),
                 // CS segment override.
-                0x2e => prefixes.seg = Some(1),
+                0x2e => prefixes.set_seg(1),
                 // SS segment override.
-                0x36 => prefixes.seg = Some(2),
+                0x36 => prefixes.set_seg(2),
                 // DS segment override.
-                0x3e => prefixes.seg = Some(3),
+                0x3e => prefixes.set_seg(3),
                 // FS segment override.
-                0x64 => prefixes.seg = Some(4),
+                0x64 => prefixes.set_seg(4),
                 // GS segment override.
-                0x65 => prefixes.seg = Some(5),
+                0x65 => prefixes.set_seg(5),
                 // LOCK is accepted but ignored because execution is single-threaded.
                 0xf0 => {}
                 op => return self.exec_opcode(mem, prefixes, op, start_eip),
@@ -191,6 +244,7 @@ impl Cpu {
         }
     }
 
+    #[inline(always)]
     fn exec_opcode(
         &mut self,
         mem: &mut Memory,
@@ -198,7 +252,7 @@ impl Cpu {
         op: u8,
         start_eip: u32,
     ) -> Result<StepOutcome> {
-        let width = if prefixes.op16 { 16 } else { 32 };
+        let width = if prefixes.op16() { 16 } else { 32 };
         match op {
             // ADD r/m,reg and reg,r/m forms.
             0x00..=0x03 => self.exec_rm_reg_op(mem, prefixes, op, AluOp::Add)?,
@@ -543,7 +597,7 @@ impl Cpu {
             }
             // CBW/CWDE sign-extends AL->AX or AX->EAX.
             0x98 => {
-                if prefixes.op16 {
+                if prefixes.op16() {
                     let al = self.get_reg8(0) as i8 as i16 as u16;
                     self.write_reg_width(Reg::Eax, 16, al as u32);
                 } else {
@@ -553,7 +607,7 @@ impl Cpu {
             }
             // CWD/CDQ sign-extends AX/EAX into DX/EDX.
             0x99 => {
-                if prefixes.op16 {
+                if prefixes.op16() {
                     let ax = self.read_reg_width(Reg::Eax, 16);
                     self.write_reg_width(Reg::Edx, 16, if (ax & 0x8000) != 0 { 0xffff } else { 0 });
                 } else {
@@ -582,7 +636,7 @@ impl Cpu {
             0xa1 => {
                 let raw = self.fetch_u32(mem)?;
                 let addr = self.apply_seg(prefixes, raw);
-                let v = if prefixes.op16 {
+                let v = if prefixes.op16() {
                     mem.read_u16(addr)? as u32
                 } else {
                     mem.read_u32(addr)?
@@ -599,7 +653,7 @@ impl Cpu {
             0xa3 => {
                 let raw = self.fetch_u32(mem)?;
                 let addr = self.apply_seg(prefixes, raw);
-                if prefixes.op16 {
+                if prefixes.op16() {
                     mem.write_u16(addr, self.read_reg_width(Reg::Eax, 16) as u16)?;
                 } else {
                     mem.write_u32(addr, self.reg(Reg::Eax))?;
@@ -697,7 +751,7 @@ impl Cpu {
             0xd0..=0xd3 => self.exec_shift_group(mem, prefixes, op)?,
             // XLATB translates AL through DS:[EBX+AL] or the segment override.
             0xd7 => {
-                let offset = if prefixes.addr16 {
+                let offset = if prefixes.addr16() {
                     self.read_reg_width(Reg::Ebx, 16)
                         .wrapping_add(self.get_reg8(0) as u32)
                         & 0xffff
@@ -778,7 +832,7 @@ impl Cpu {
     fn exec_0f(&mut self, mem: &mut Memory, prefixes: Prefixes) -> Result<()> {
         let op = self.fetch_u8(mem)?;
         let start_eip = self.eip.wrapping_sub(2);
-        let width = if prefixes.op16 { 16 } else { 32 };
+        let width = if prefixes.op16() { 16 } else { 32 };
         match op {
             // RDTSC returns a deterministic zero timestamp for replay stability.
             0x31 => {
@@ -979,7 +1033,7 @@ impl Cpu {
     fn exec_mov_rm_reg(&mut self, mem: &mut Memory, prefixes: Prefixes, op: u8) -> Result<()> {
         let bits = if op == 0x88 || op == 0x8a {
             8
-        } else if prefixes.op16 {
+        } else if prefixes.op16() {
             16
         } else {
             32
@@ -1012,7 +1066,7 @@ impl Cpu {
     ) -> Result<()> {
         let bits = if (op & 1) == 0 {
             8
-        } else if prefixes.op16 {
+        } else if prefixes.op16() {
             16
         } else {
             32
@@ -1045,7 +1099,7 @@ impl Cpu {
     fn exec_group1(&mut self, mem: &mut Memory, prefixes: Prefixes, op: u8) -> Result<()> {
         let bits = if op == 0x80 {
             8
-        } else if prefixes.op16 {
+        } else if prefixes.op16() {
             16
         } else {
             32
@@ -1087,7 +1141,7 @@ impl Cpu {
     fn exec_group_f6(&mut self, mem: &mut Memory, prefixes: Prefixes, op: u8) -> Result<()> {
         let bits = if op == 0xf6 {
             8
-        } else if prefixes.op16 {
+        } else if prefixes.op16() {
             16
         } else {
             32
@@ -1173,7 +1227,7 @@ impl Cpu {
     ) -> Result<()> {
         let bits = if op == 0xfe {
             8
-        } else if prefixes.op16 {
+        } else if prefixes.op16() {
             16
         } else {
             32
@@ -1227,7 +1281,7 @@ impl Cpu {
     fn exec_shift_group(&mut self, mem: &mut Memory, prefixes: Prefixes, op: u8) -> Result<()> {
         let bits = if op == 0xc0 || op == 0xd0 || op == 0xd2 {
             8
-        } else if prefixes.op16 {
+        } else if prefixes.op16() {
             16
         } else {
             32
@@ -1306,7 +1360,7 @@ impl Cpu {
     fn exec_string(&mut self, mem: &mut Memory, prefixes: Prefixes, op: u8) -> Result<()> {
         let elem = match op {
             0xa5 | 0xa7 | 0xab | 0xad | 0xaf => {
-                if prefixes.op16 {
+                if prefixes.op16() {
                     2
                 } else {
                     4
@@ -1314,7 +1368,7 @@ impl Cpu {
             }
             _ => 1,
         };
-        let mut count = if prefixes.rep.is_some() {
+        let mut count = if prefixes.rep().is_some() {
             self.reg(Reg::Ecx)
         } else {
             1
@@ -1333,7 +1387,7 @@ impl Cpu {
                     let rhs = self.read_mem_width(mem, self.reg(Reg::Edi), elem * 8)?;
                     self.sub(lhs, rhs, elem * 8, false);
                     self.bump_si_di(elem, true, true);
-                    if let Some(rep) = prefixes.rep {
+                    if let Some(rep) = prefixes.rep() {
                         let z = self.flag(FLAG_ZF);
                         if (rep == RepPrefix::Repe && !z) || (rep == RepPrefix::Repne && z) {
                             count -= 1;
@@ -1359,7 +1413,7 @@ impl Cpu {
                     let rhs = self.read_mem_width(mem, self.reg(Reg::Edi), elem * 8)?;
                     self.sub(lhs, rhs, elem * 8, false);
                     self.bump_di(elem);
-                    if let Some(rep) = prefixes.rep {
+                    if let Some(rep) = prefixes.rep() {
                         let z = self.flag(FLAG_ZF);
                         if (rep == RepPrefix::Repe && !z) || (rep == RepPrefix::Repne && z) {
                             count -= 1;
@@ -1370,11 +1424,11 @@ impl Cpu {
                 _ => unreachable!(),
             }
             count -= 1;
-            if prefixes.rep.is_none() {
+            if prefixes.rep().is_none() {
                 break;
             }
         }
-        if prefixes.rep.is_some() {
+        if prefixes.rep().is_some() {
             self.set_reg(Reg::Ecx, count);
         }
         Ok(())
@@ -1404,7 +1458,7 @@ impl Cpu {
                 }
                 // FLDENV m14/28byte restores the x87 environment.
                 (0xd9, 4) => {
-                    self.x87_load_env(mem, addr, prefixes.op16)?;
+                    self.x87_load_env(mem, addr, prefixes.op16())?;
                     return Ok(());
                 }
                 // FST/FSTP m32real stores ST0 as f32; /3 pops after storing.
@@ -1423,7 +1477,7 @@ impl Cpu {
                 }
                 // FNSTENV m14/28byte stores the modeled x87 environment.
                 (0xd9, 6) => {
-                    self.x87_store_env(mem, addr, prefixes.op16)?;
+                    self.x87_store_env(mem, addr, prefixes.op16())?;
                     return Ok(());
                 }
                 // FNSTCW stores the x87 control word.
@@ -1505,12 +1559,12 @@ impl Cpu {
                 }
                 // FRSTOR m94/108byte restores the x87 environment and registers.
                 (0xdd, 4) => {
-                    self.x87_restore_state(mem, addr, prefixes.op16)?;
+                    self.x87_restore_state(mem, addr, prefixes.op16())?;
                     return Ok(());
                 }
                 // FSAVE/FNSAVE m94/108byte saves state and resets the x87 unit.
                 (0xdd, 6) => {
-                    self.x87_save_state(mem, addr, prefixes.op16)?;
+                    self.x87_save_state(mem, addr, prefixes.op16())?;
                     return Ok(());
                 }
                 // DE /0../7 apply or compare 16-bit integer memory operands with ST0.
@@ -2591,7 +2645,7 @@ impl Cpu {
 
     #[inline(always)]
     fn fetch_modrm(&mut self, mem: &Memory, prefixes: Prefixes) -> Result<ModRm> {
-        if prefixes.addr16 {
+        if prefixes.addr16() {
             return Err(Error::Cpu(format!(
                 "16-bit addressing mode unsupported at {:08x}",
                 self.eip
@@ -2641,7 +2695,7 @@ impl Cpu {
 
     #[inline(always)]
     fn apply_seg(&self, prefixes: Prefixes, addr: u32) -> u32 {
-        if let Some(seg) = prefixes.seg {
+        if let Some(seg) = prefixes.seg() {
             addr.wrapping_add(self.seg_base[seg])
         } else {
             addr
@@ -3354,6 +3408,27 @@ mod tests {
 
     const CODE: u32 = 0x0001_0000;
     const STACK: u32 = 0x0002_0000;
+
+    #[test]
+    fn packed_prefixes_preserve_independent_overrides() {
+        let mut prefixes = Prefixes::default();
+        prefixes.set_op16();
+        prefixes.set_addr16();
+        prefixes.set_rep(RepPrefix::Repne);
+        prefixes.set_seg(5);
+
+        assert!(prefixes.op16());
+        assert!(prefixes.addr16());
+        assert_eq!(prefixes.rep(), Some(RepPrefix::Repne));
+        assert_eq!(prefixes.seg(), Some(5));
+
+        prefixes.set_rep(RepPrefix::Repe);
+        prefixes.set_seg(0);
+        assert!(prefixes.op16());
+        assert!(prefixes.addr16());
+        assert_eq!(prefixes.rep(), Some(RepPrefix::Repe));
+        assert_eq!(prefixes.seg(), Some(0));
+    }
 
     #[test]
     fn combined_arithmetic_flag_write_matches_i386_formulas() {

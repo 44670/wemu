@@ -1617,27 +1617,37 @@ impl Emulator {
 
     #[cfg(not(debug_assertions))]
     fn run_plain_cpu_batch(&mut self, end: u64) -> Result<Option<StopReason>> {
-        while self.insns < end {
+        let mut insns = self.insns;
+        while insns < end {
             if self.hle.contains_addr(self.cpu.eip) {
+                self.insns = insns;
                 return Ok(None);
             }
             let eip = self.cpu.eip;
-            let outcome = self
-                .cpu
-                .step(&mut self.memory)
-                .map_err(|err| self.cpu_execution_error(eip, err))?;
+            let outcome = match self.cpu.step(&mut self.memory) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    self.insns = insns;
+                    return Err(self.cpu_execution_error(eip, err));
+                }
+            };
             match outcome {
-                StepOutcome::Continue => self.insns += 1,
+                StepOutcome::Continue => insns += 1,
                 StepOutcome::JumpedToHle => {
-                    self.insns += 1;
-                    return Ok(None);
+                    insns += 1;
+                    if self.hle.contains_addr(self.cpu.eip) {
+                        self.insns = insns;
+                        return Ok(None);
+                    }
                 }
                 StepOutcome::Halted => {
+                    self.insns = insns;
                     self.stopped = Some(StopReason::CpuHalted);
                     return Ok(Some(StopReason::CpuHalted));
                 }
             }
         }
+        self.insns = insns;
         Ok(None)
     }
 
@@ -2165,6 +2175,9 @@ impl Emulator {
                 BackendEvent::MouseRightButtonUpHwnd { hwnd, x, y } if window_ready => {
                     self.hle.post_mouse_right_button_up_client(*hwnd, *x, *y);
                 }
+                BackendEvent::MenuCommand { hwnd, command } if window_ready => {
+                    self.hle.post_menu_command(*hwnd, *command);
+                }
                 BackendEvent::KeyDown { vk } if window_ready => {
                     self.record_input(JournalEvent::KeyDown { vk: *vk })?;
                     self.hle.post_key_down(*vk);
@@ -2561,6 +2574,39 @@ mod tests {
         assert_eq!(emu.cpu.reg(Reg::Eax), 0);
         assert_eq!(emu.cpu.reg(Reg::Esp), STACK + 0x800);
         assert_eq!(emu.insns, 3);
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_batch_keeps_ordinary_guest_calls_inside_batch() {
+        let mut emu = Emulator::new();
+        const CODE: u32 = 0x0040_0000;
+        const STACK: u32 = 0x0041_0000;
+        emu.memory
+            .map(
+                CODE,
+                0x1000,
+                PagePerm::READ | PagePerm::WRITE | PagePerm::EXEC,
+            )
+            .unwrap();
+        emu.memory
+            .map(STACK, 0x1000, PagePerm::READ | PagePerm::WRITE)
+            .unwrap();
+        // CALL function; HLT; function: MOV EAX, 42; RET.
+        emu.memory
+            .write_bytes(
+                CODE,
+                &[0xe8, 0x01, 0x00, 0x00, 0x00, 0xf4, 0xb8, 42, 0, 0, 0, 0xc3],
+            )
+            .unwrap();
+        emu.cpu.eip = CODE;
+        emu.cpu.set_reg(Reg::Esp, STACK + 0x800);
+
+        assert_eq!(emu.run_plain_cpu_batch(3).unwrap(), None);
+        assert_eq!(emu.insns, 3);
+        assert_eq!(emu.cpu.eip, CODE + 5);
+        assert_eq!(emu.cpu.reg(Reg::Eax), 42);
+        assert_eq!(emu.cpu.reg(Reg::Esp), STACK + 0x800);
     }
 
     #[test]

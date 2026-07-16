@@ -305,6 +305,7 @@ pub struct PresentationSnapshot {
     pub(crate) focus_hwnd: u32,
     pub(crate) capture_hwnd: u32,
     pub(crate) generation: u64,
+    pub(crate) popup_menu: Option<PopupMenuSnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -323,6 +324,26 @@ pub struct WindowSnapshot {
     pub(crate) client_surface: u32,
     pub(crate) style: u32,
     pub(crate) ex_style: u32,
+    pub(crate) menu: Vec<MenuItemSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct MenuItemSnapshot {
+    pub(crate) id: u32,
+    pub(crate) text: String,
+    pub(crate) separator: bool,
+    pub(crate) enabled: bool,
+    pub(crate) checked: bool,
+    pub(crate) items: Vec<MenuItemSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct PopupMenuSnapshot {
+    pub(crate) owner: u32,
+    pub(crate) rect: WindowRect,
+    pub(crate) items: Vec<MenuItemSnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -367,6 +388,11 @@ pub(crate) fn presentation_snapshot(emu: &Emulator) -> PresentationSnapshot {
                 client_surface: snapshot_client_surface(&emu.hle, window),
                 style: window.style,
                 ex_style: window.ex_style,
+                menu: emu
+                    .hle
+                    .window_menu_handle(window)
+                    .map(|menu| snapshot_menu_items(&emu.hle, menu, &mut Vec::new()))
+                    .unwrap_or_default(),
             }
         })
         .collect();
@@ -386,6 +412,18 @@ pub(crate) fn presentation_snapshot(emu: &Emulator) -> PresentationSnapshot {
         })
         .collect();
 
+    let popup_menu = emu.hle.active_popup_menu.as_ref().map(|popup| {
+        let left = popup.items.iter().map(|item| item.rect.left).min().unwrap_or(0);
+        let top = popup.items.iter().map(|item| item.rect.top).min().unwrap_or(0);
+        let right = popup.items.iter().map(|item| item.rect.right).max().unwrap_or(left);
+        let bottom = popup.items.iter().map(|item| item.rect.bottom).max().unwrap_or(top);
+        PopupMenuSnapshot {
+            owner: popup.owner,
+            rect: WindowRect { left, top, right, bottom },
+            items: snapshot_menu_items(&emu.hle, popup.menu, &mut Vec::new()),
+        }
+    });
+
     PresentationSnapshot {
         windows,
         surfaces,
@@ -393,6 +431,7 @@ pub(crate) fn presentation_snapshot(emu: &Emulator) -> PresentationSnapshot {
         focus_hwnd: emu.hle.focus_window,
         capture_hwnd: emu.hle.capture_window,
         generation: emu.hle.presentation_generation,
+        popup_menu,
     }
 }
 
@@ -427,6 +466,8 @@ pub fn presentation_snapshot_json(emu: &Emulator) -> Vec<u8> {
         push_json_u32(&mut out, "client_surface", window.client_surface, true);
         push_json_u32(&mut out, "style", window.style, true);
         push_json_u32(&mut out, "ex_style", window.ex_style, true);
+        out.push_str(",\"menu\":");
+        push_menu_items_json(&mut out, &window.menu);
         out.push('}');
     }
     out.push_str("],\"surfaces\":[");
@@ -455,8 +496,67 @@ pub fn presentation_snapshot_json(emu: &Emulator) -> Vec<u8> {
     push_json_u32(&mut out, "focus_hwnd", snapshot.focus_hwnd, true);
     push_json_u32(&mut out, "capture_hwnd", snapshot.capture_hwnd, true);
     push_json_u64(&mut out, "generation", snapshot.generation, true);
+    out.push_str(",\"popup_menu\":");
+    if let Some(popup) = &snapshot.popup_menu {
+        out.push('{');
+        push_json_u32(&mut out, "owner", popup.owner, false);
+        out.push_str(",\"rect\":");
+        push_window_rect_json(&mut out, popup.rect);
+        out.push_str(",\"items\":");
+        push_menu_items_json(&mut out, &popup.items);
+        out.push('}');
+    } else {
+        out.push_str("null");
+    }
     out.push('}');
     out.into_bytes()
+}
+
+fn snapshot_menu_items(hle: &Hle, menu: u32, ancestors: &mut Vec<u32>) -> Vec<MenuItemSnapshot> {
+    const MAX_MENU_DEPTH: usize = 16;
+    if ancestors.len() >= MAX_MENU_DEPTH || ancestors.contains(&menu) {
+        return Vec::new();
+    }
+    let Some(menu_state) = hle.menu(menu) else {
+        return Vec::new();
+    };
+    ancestors.push(menu);
+    let items = menu_state
+        .items
+        .iter()
+        .map(|item| MenuItemSnapshot {
+            id: item.id,
+            text: item.text.clone(),
+            separator: item.separator,
+            enabled: item.enabled,
+            checked: item.checked,
+            items: (item.submenu != 0)
+                .then(|| snapshot_menu_items(hle, item.submenu, ancestors))
+                .unwrap_or_default(),
+        })
+        .collect();
+    ancestors.pop();
+    items
+}
+
+fn push_menu_items_json(out: &mut String, items: &[MenuItemSnapshot]) {
+    out.push('[');
+    for (index, item) in items.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        out.push('{');
+        push_json_u32(out, "id", item.id, false);
+        out.push_str(",\"text\":");
+        crate::push_json_string(out, &item.text);
+        push_json_bool(out, "separator", item.separator);
+        push_json_bool(out, "enabled", item.enabled);
+        push_json_bool(out, "checked", item.checked);
+        out.push_str(",\"items\":");
+        push_menu_items_json(out, &item.items);
+        out.push('}');
+    }
+    out.push(']');
 }
 
 pub fn surface_rgba_rect(
@@ -548,6 +648,7 @@ pub fn ack_present(emu: &mut Emulator, generation: u64) -> bool {
     for surface in emu.hle.guest_surfaces.values_mut() {
         surface.dirty.clear();
     }
+    emu.hle.hle_windows_dirty = false;
     true
 }
 
@@ -702,7 +803,7 @@ mod directx_tests {
         hle_pat_blt, hle_surface_blt_fast, hle_surface_set_clipper, mark_surface_dirty_rect,
         presentation_generation, presentation_snapshot, presentation_snapshot_json, read_surface_info,
         read_surface_pixel_colorref, surface_rgba_rect, window_client_rect, ack_present,
-        DirtySet, HleCallback, HleControlKind, HleEntry, HleWindow, RectI, SurfaceRole,
+        DirtySet, HleCallback, HleControlKind, HleEntry, HleMenu, HleMenuItem, HleWindow, RectI, SurfaceRole,
         WindowRect, DIALOG_BORDER, DIALOG_TITLE_HEIGHT, WS_CAPTION,
     };
     use crate::cpu::Reg;
@@ -1279,6 +1380,27 @@ mod directx_tests {
         emu.hle
             .set_guest_surface_role(surf, SurfaceRole::WindowClient { hwnd });
         emu.hle.window_mut(hwnd).unwrap().client_surface = surf;
+        let submenu = emu.hle.alloc_menu_handle(HleMenu {
+            items: vec![HleMenuItem {
+                id: 0x1234,
+                text: "&Open\tCtrl+O".to_string(),
+                submenu: 0,
+                separator: false,
+                enabled: true,
+                checked: true,
+            }],
+        });
+        let menu = emu.hle.alloc_menu_handle(HleMenu {
+            items: vec![HleMenuItem {
+                id: 0,
+                text: "&File".to_string(),
+                submenu,
+                separator: false,
+                enabled: true,
+                checked: false,
+            }],
+        });
+        emu.hle.window_mut(hwnd).unwrap().id = menu;
         mark_surface_dirty_rect(
             &mut emu,
             surface,
@@ -1295,6 +1417,9 @@ mod directx_tests {
         assert!(json.contains("\"windows\":["));
         assert!(json.contains("\"title\":\"Q\\\"A\""));
         assert!(json.contains("\"client_surface\":"));
+        assert!(json.contains("\"menu\":[{\"id\":0,\"text\":\"&File\""));
+        assert!(json.contains("\"text\":\"&Open\\tCtrl+O\""));
+        assert!(json.contains("\"checked\":true"));
         assert!(json.contains(&surf.to_string()));
         assert!(json.contains("\"surfaces\":["));
         assert!(json.contains("\"dirty_rects\":[{\"left\":1,\"top\":2,\"right\":4,\"bottom\":5}]"));
@@ -1332,6 +1457,8 @@ mod directx_tests {
         let generation = presentation_generation(&emu);
         assert!(ack_present(&mut emu, generation));
         assert!(presentation_snapshot(&emu).surfaces[0].dirty_rects.is_empty());
+        emu.hle.mark_hle_windows_dirty();
+        assert!(presentation_generation(&emu) > generation);
 
         let surface = read_surface_info(&emu, surf).unwrap();
         mark_surface_dirty_rect(&mut emu, surface, surface.full_rect());
