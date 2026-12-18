@@ -366,6 +366,31 @@ fn vk_to_unshifted_char(vk: u32) -> u32 {
     }
 }
 
+// int ShowCursor(BOOL bShow)
+// Return the updated signed count. Nested hides require matching shows.
+fn hle_show_cursor(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let delta = if arg(emu, 0) != 0 { 1 } else { -1 };
+    emu.hle.cursor_count = emu.hle.cursor_count.wrapping_add(delta);
+    ret(emu, emu.hle.cursor_count as u32);
+    HleResult::Retn(4)
+}
+
+// HCURSOR SetCursor(HCURSOR hCursor)
+// Select a handle or hide the cursor with NULL, returning the previous handle.
+fn hle_set_cursor(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let previous = emu.hle.cursor_handle;
+    emu.hle.cursor_handle = arg(emu, 0);
+    ret(emu, previous);
+    HleResult::Retn(4)
+}
+
+// HCURSOR GetCursor(void)
+// Return the selected handle even when the display counter is negative.
+fn hle_get_cursor(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    ret(emu, emu.hle.cursor_handle);
+    HleResult::Retn(0)
+}
+
 // BOOL GetCursorPos(LPPOINT lpPoint)
 // Return the current HLE cursor position for input replay.
 fn hle_get_cursor_pos(emu: &mut Emulator, _: &HleEntry) -> HleResult {
@@ -546,7 +571,7 @@ fn hle_get_focus(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 fn hle_set_focus(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let hwnd = arg(emu, 0);
     let old = emu.hle.focus_window;
-    emu.hle.focus_window = hwnd;
+    emu.hle.set_focus_window(hwnd);
     ret(emu, old);
     HleResult::Retn(4)
 }
@@ -554,7 +579,8 @@ fn hle_set_focus(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 // BOOL SetForegroundWindow(HWND hwnd)
 // Mark the requested window as focused in the single-frontend window manager.
 fn hle_set_foreground_window(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    emu.hle.focus_window = arg(emu, 0);
+    let hwnd = arg(emu, 0);
+    emu.hle.set_focus_window(hwnd);
     ret(emu, 1);
     HleResult::Retn(4)
 }
@@ -562,7 +588,8 @@ fn hle_set_foreground_window(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 // BOOL BringWindowToTop(HWND hwnd)
 // Mark the requested window as focused in the single-frontend window manager.
 fn hle_bring_window_to_top(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    emu.hle.focus_window = arg(emu, 0);
+    let hwnd = arg(emu, 0);
+    emu.hle.set_focus_window(hwnd);
     ret(emu, 1);
     HleResult::Retn(4)
 }

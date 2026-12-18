@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "wemu-aot-arm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "wemu_aot"
+path = "../backend.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+num-traits = { version = "0.2.19", default-features = false, features = ["libm"] }
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+codegen-units = 1
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(wemu_aot_codegen)', 'cfg(wemu_aot_samples)', 'cfg(feature, values("aot"))'] }

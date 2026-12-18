@@ -1,19 +1,38 @@
+#![cfg_attr(target_os = "none", no_std)]
+
+#[cfg(target_os = "none")]
+#[macro_use]
+extern crate alloc;
+#[cfg(target_os = "none")]
+#[macro_use]
+mod handheld;
+#[cfg(target_os = "none")]
+use handheld::prelude::*;
+
+#[cfg(all(feature = "aot", any(target_os = "linux", target_os = "none")))]
+mod aot;
+#[cfg(all(feature = "aot", any(target_os = "linux", target_os = "none")))]
+mod aot_abi;
 pub(crate) mod app_db;
 pub mod arena;
 pub mod backend;
 pub mod cpu;
+#[cfg(not(target_os = "none"))]
 pub mod debugger;
 pub mod guest_path;
 pub mod hle;
 pub mod journal;
 pub mod memory;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "none")))]
 pub(crate) mod native_zip;
 pub mod pe;
 pub mod png;
+#[cfg(all(target_os = "linux", feature = "aot-profile"))]
+mod profile;
 pub mod text_encoding;
 
 use std::fmt::Write as _;
+#[cfg(not(target_os = "none"))]
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,6 +44,10 @@ use crate::guest_path::GuestPath;
 const HEADLESS_INSNS_PER_MS: u64 = 1000;
 const STATE_CHECK_INSNS: u64 = 1_024;
 const FRAME_DEADLINE_CHECK_INSNS: u64 = 4_096;
+// Shorter slices keep polling responsive on a single ARM11.
+#[cfg(target_os = "none")]
+const LIVE_CPU_SERVICE_CHECK_INSNS: u64 = 16_384;
+#[cfg(not(target_os = "none"))]
 const LIVE_CPU_SERVICE_CHECK_INSNS: u64 = 1_000_000;
 const LIVE_HLE_SERVICE_CHECK_CALLS: u32 = 32;
 #[cfg(not(target_arch = "wasm32"))]
@@ -157,6 +180,13 @@ fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+#[cfg(target_os = "none")]
+fn case_insensitive_existing_dir(_: &Path) -> Option<PathBuf> {
+    // FatFs already resolved the path without regard to ASCII case.
+    None
+}
+
+#[cfg(not(target_os = "none"))]
 fn case_insensitive_existing_dir(path: &Path) -> Option<PathBuf> {
     use std::path::Component;
 
@@ -356,6 +386,10 @@ pub struct RunConfig {
     pub screenshot: Option<PathBuf>,
     pub journal: Option<JournalInput>,
     pub record: Option<PathBuf>,
+    #[cfg(all(target_os = "linux", feature = "aot-profile"))]
+    pub profile: Option<PathBuf>,
+    #[cfg(all(target_os = "linux", feature = "aot"))]
+    pub aot_dir: Option<PathBuf>,
     pub frontend: FrontendKind,
     pub frontend_fps: u32,
     pub sdl_ws: Option<String>,
@@ -381,6 +415,10 @@ impl Default for RunConfig {
             screenshot: Some(PathBuf::from("/tmp/wemu.png")),
             journal: None,
             record: None,
+            #[cfg(all(target_os = "linux", feature = "aot-profile"))]
+            profile: None,
+            #[cfg(all(target_os = "linux", feature = "aot"))]
+            aot_dir: None,
             frontend: FrontendKind::Headless,
             frontend_fps: DEFAULT_FRONTEND_FPS,
             sdl_ws: None,
@@ -539,6 +577,10 @@ impl EipHistory {
 }
 
 pub struct Emulator {
+    #[cfg(all(target_os = "linux", feature = "aot-profile"))]
+    profile: profile::Profile,
+    #[cfg(all(feature = "aot", any(target_os = "linux", target_os = "none")))]
+    aot: Option<aot::Native>,
     pub memory: Memory,
     pub cpu: Cpu,
     pub hle: Hle,
@@ -551,6 +593,8 @@ pub struct Emulator {
     pub trace_after: u64,
     pub stopped: Option<StopReason>,
     pub argv: Vec<String>,
+    #[cfg(target_os = "none")]
+    gdi_big5: bool,
     guest_module_file_name: String,
     guest_command_line: String,
     pub journal: Journal,
@@ -577,6 +621,10 @@ pub struct Emulator {
 impl Emulator {
     pub fn new() -> Self {
         Self {
+            #[cfg(all(target_os = "linux", feature = "aot-profile"))]
+            profile: profile::Profile::default(),
+            #[cfg(all(feature = "aot", any(target_os = "linux", target_os = "none")))]
+            aot: None,
             memory: Memory::new(),
             cpu: Cpu::new(),
             hle: Hle::new(),
@@ -592,6 +640,8 @@ impl Emulator {
             trace_after: 0,
             stopped: None,
             argv: Vec::new(),
+            #[cfg(target_os = "none")]
+            gdi_big5: false,
             guest_module_file_name: String::new(),
             guest_command_line: String::new(),
             journal: Journal::default(),
@@ -617,6 +667,12 @@ impl Emulator {
     }
 
     pub fn configure(&mut self, cfg: &RunConfig) -> Result<()> {
+        #[cfg(all(target_os = "linux", feature = "aot-profile"))]
+        self.profile.enable(cfg.profile.is_some());
+        #[cfg(all(feature = "aot", any(target_os = "linux", target_os = "none")))]
+        {
+            self.aot = None;
+        }
         self.max_insns = cfg.max_insns;
         self.breakpoints = cfg.breakpoints.clone();
         self.trace = cfg.trace;
@@ -718,6 +774,10 @@ impl Emulator {
         let Some(entry) = app_db::find_by_exe_path(module_file_name) else {
             return;
         };
+        #[cfg(target_os = "none")]
+        {
+            self.gdi_big5 = entry.ansi_codepage.eq_ignore_ascii_case("big5");
+        }
         let explicit = |drive: char| {
             explicit_mounts
                 .iter()
@@ -736,6 +796,8 @@ impl Emulator {
             }
             let candidates = host_named_directory_candidates(exe_host_path, c_root, asset.name);
             if let Some(path) = find_existing_host_dir(candidates) {
+                #[cfg(target_os = "none")]
+                eprintln!("{}: {} ({})", mount.drive, path.display(), mount.device);
                 self.hle.set_drive_mount(mount.drive, path);
                 self.hle.set_drive_device(mount.drive, mount.device);
             }
@@ -768,18 +830,27 @@ impl Emulator {
     }
 
     pub fn load_exe(&mut self, exe: &Path) -> Result<()> {
+        #[cfg(all(target_os = "linux", feature = "aot-profile"))]
+        let image = {
+            let file = fs::read(exe)?;
+            self.profile.identify(&file);
+            pe::load_pe32_bytes(exe.to_path_buf(), &file, &mut self.memory, &mut self.hle)?
+        };
+        #[cfg(not(all(target_os = "linux", feature = "aot-profile")))]
         let image = pe::load_pe32(exe, &mut self.memory, &mut self.hle)?;
         self.hle.check_strict_hle_imports()?;
         self.finish_load_exe(exe, image)
     }
 
     pub fn load_exe_bytes(&mut self, exe: &Path, bytes: &[u8]) -> Result<()> {
+        #[cfg(all(target_os = "linux", feature = "aot-profile"))]
+        self.profile.identify(bytes);
         let image = pe::load_pe32_bytes(exe.to_path_buf(), bytes, &mut self.memory, &mut self.hle)?;
         self.hle.check_strict_hle_imports()?;
         self.finish_load_exe(exe, image)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "none")))]
     fn load_zip_config(&mut self, cfg: &RunConfig) -> Result<()> {
         let zip_path = cfg
             .zip
@@ -1624,6 +1695,20 @@ impl Emulator {
                 return Ok(None);
             }
             let eip = self.cpu.eip;
+            #[cfg(all(feature = "aot", any(target_os = "linux", target_os = "none")))]
+            if let Some(native) = self.aot.as_mut().filter(|n| n.contains(eip)) {
+                let retired = match native.execute(&mut self.cpu, end - insns) {
+                    Ok(count) => count,
+                    Err(error) => {
+                        self.insns = insns;
+                        return Err(error);
+                    }
+                };
+                if retired != 0 {
+                    insns += retired;
+                    continue;
+                }
+            }
             let outcome = match self.cpu.step(&mut self.memory) {
                 Ok(outcome) => outcome,
                 Err(err) => {
@@ -1631,6 +1716,10 @@ impl Emulator {
                     return Err(self.cpu_execution_error(eip, err));
                 }
             };
+            #[cfg(all(target_os = "linux", feature = "aot-profile"))]
+            if outcome != StepOutcome::Halted {
+                self.profile.step(eip, self.cpu.eip);
+            }
             match outcome {
                 StepOutcome::Continue => insns += 1,
                 StepOutcome::JumpedToHle => {
@@ -1690,6 +1779,8 @@ impl Emulator {
 
         if self.hle.contains_addr(self.cpu.eip) {
             let eip = self.cpu.eip;
+            #[cfg(all(target_os = "linux", feature = "aot-profile"))]
+            let old_sp = self.cpu.reg(cpu::Reg::Esp);
             self.record_eip_history("hle");
             let reason = match hle::Hle::dispatch(self) {
                 Ok(reason) => reason,
@@ -1704,6 +1795,12 @@ impl Emulator {
             if let Some(reason) = reason {
                 self.stopped = Some(reason);
                 return Ok(Some(reason));
+            }
+            // A newly pushed guest frame is a callback candidate. Ordinary
+            // HLE returns pop their caller and must not seed a function.
+            #[cfg(all(target_os = "linux", feature = "aot-profile"))]
+            if self.cpu.reg(cpu::Reg::Esp) < old_sp && !self.hle.contains_addr(self.cpu.eip) {
+                self.profile.callback(self.cpu.eip);
             }
             self.insns += 1;
             return Ok(None);
@@ -1743,6 +1840,10 @@ impl Emulator {
             Ok(outcome) => outcome,
             Err(err) => return Err(self.cpu_execution_error(eip, err)),
         };
+        #[cfg(all(target_os = "linux", feature = "aot-profile"))]
+        if step_outcome != StepOutcome::Halted {
+            self.profile.step(eip, self.cpu.eip);
+        }
         match step_outcome {
             StepOutcome::Continue => {
                 self.insns += 1;
@@ -1794,6 +1895,7 @@ impl Emulator {
         String::new()
     }
 
+    #[cfg(not(target_os = "none"))]
     pub fn run_config(cfg: &RunConfig) -> Result<(StopReason, Self)> {
         let mut emu = Self::new();
         emu.configure(cfg)?;
@@ -1811,7 +1913,29 @@ impl Emulator {
             }
         } else {
             let exe = emu.resolve_load_exe(cfg)?;
+            #[cfg(all(target_os = "linux", feature = "aot"))]
+            if let Some(dir) = &cfg.aot_dir {
+                let file = fs::read(&exe)?;
+                emu.load_exe_bytes(&exe, &file)?;
+                if emu.plain_cpu_batch_enabled() {
+                    match aot::Native::open(dir, &exe, &file) {
+                        Ok(native) => emu.aot = Some(native),
+                        Err(reason) => eprintln!("AOT fallback: {reason}"),
+                    }
+                } else {
+                    eprintln!("AOT fallback: diagnostic execution");
+                }
+            } else {
+                emu.load_exe(&exe)?;
+            }
+            #[cfg(not(all(target_os = "linux", feature = "aot")))]
             emu.load_exe(&exe)?;
+        }
+        #[cfg(all(target_os = "linux", feature = "aot", feature = "aot-profile"))]
+        if cfg.aot_dir.is_some() && cfg.profile.is_some() && emu.aot.is_none() {
+            return Err(Error::Cli(
+                "fallback profiling needs a loaded AOT module".into(),
+            ));
         }
         let stop = if cfg.debug_on_crash {
             let old_panic_hook = std::panic::take_hook();
@@ -1833,9 +1957,28 @@ impl Emulator {
         } else {
             emu.run()?
         };
+        #[cfg(all(target_os = "linux", feature = "aot-profile"))]
+        if let Some(path) = &cfg.profile {
+            #[cfg(feature = "aot")]
+            let fallback = emu.aot.is_some();
+            #[cfg(not(feature = "aot"))]
+            let fallback = false;
+            emu.profile.write(path, fallback)?;
+        }
         if let Some(path) = &cfg.screenshot {
-            let png = emu.screenshot_png()?;
-            fs::write(path, png)?;
+            // A game that exits before rendering must not mask its stop reason
+            // behind a teardown screenshot failure.
+            match emu.screenshot_png() {
+                Ok(png) => fs::write(path, png)?,
+                Err(err) => eprintln!("screenshot skipped: {err}"),
+            }
+        }
+        #[cfg(all(target_os = "linux", feature = "aot"))]
+        {
+            eprintln!("wemu eflags={:08x}", emu.cpu.eflags());
+            if let Some(native) = &emu.aot {
+                native.report();
+            }
         }
         Ok((stop, emu))
     }
@@ -1972,7 +2115,7 @@ impl Emulator {
             last_hle,
             last_hle_us_ago,
             self.cpu.eip,
-            self.cpu.eflags,
+            self.cpu.eflags(),
             self.cpu.reg(cpu::Reg::Eax),
             self.cpu.reg(cpu::Reg::Ecx),
             self.cpu.reg(cpu::Reg::Edx),
@@ -2015,7 +2158,7 @@ impl Emulator {
             self.cpu.reg(cpu::Reg::Ebp),
             self.cpu.reg(cpu::Reg::Esi),
             self.cpu.reg(cpu::Reg::Edi),
-            self.cpu.eflags,
+            self.cpu.eflags(),
         );
         let esp = self.cpu.reg(cpu::Reg::Esp);
         for index in 0..8 {

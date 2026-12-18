@@ -41,7 +41,7 @@ fn hle_show_window(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
     if show_window_cmd_activates(cmd) && proc != 0 {
         let old_focus = emu.hle.focus_window;
         let old_active = top_level_hwnd_for(emu, old_focus).unwrap_or(0);
-        emu.hle.focus_window = hwnd;
+        emu.hle.set_focus_window(hwnd);
         let mut messages = Vec::with_capacity(3);
         if old_active == 0 {
             messages.push(Message {
@@ -72,9 +72,9 @@ fn hle_show_window(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
         return HleResult::Retn(8);
     }
     if cmd != 0 {
-        emu.hle.focus_window = hwnd;
+        emu.hle.set_focus_window(hwnd);
     } else if emu.hle.focus_window == hwnd {
-        emu.hle.focus_window = 0;
+        emu.hle.set_focus_window(0);
     }
     ret(emu, was_visible as u32);
     HleResult::Retn(8)
@@ -3067,7 +3067,7 @@ fn dispatch_edit_message(emu: &mut Emulator, message: Message) -> Option<u32> {
     match message.msg {
         WM_SETFOCUS | WM_KILLFOCUS | WM_KEYUP | WM_MOUSEMOVE | WM_LBUTTONUP => Some(0),
         WM_LBUTTONDOWN => {
-            emu.hle.focus_window = message.hwnd;
+            emu.hle.set_focus_window(message.hwnd);
             Some(0)
         }
         WM_KEYDOWN if message.wparam == VK_BACK => {

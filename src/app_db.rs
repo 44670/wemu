@@ -1,5 +1,7 @@
 #[derive(Clone, Copy)]
 pub(crate) struct AppDbEntry {
+    #[cfg(target_os = "none")]
+    pub(crate) ansi_codepage: &'static str,
     pub(crate) executables: &'static [AppDbExecutable],
     pub(crate) required_assets: &'static [AppDbRequiredAsset],
 }

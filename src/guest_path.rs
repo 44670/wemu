@@ -1,3 +1,5 @@
+#[cfg(target_os = "none")]
+use crate::handheld::prelude::*;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Eq, PartialEq)]

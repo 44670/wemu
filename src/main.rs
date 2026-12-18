@@ -34,6 +34,10 @@ fn parse_mount(s: &str) -> Result<(char, PathBuf), Error> {
 }
 
 fn usage() {
+    #[cfg(all(target_os = "linux", feature = "aot-profile"))]
+    eprintln!("--profile NEW_FILE writes guest edges (interpreter fallbacks only with --aot-dir)");
+    #[cfg(all(target_os = "linux", feature = "aot"))]
+    eprintln!("--aot-dir TRUSTED_DIR enables a native [exe_name].wemu.aot library");
     eprintln!(
         "usage: wemu --mount C:=/dir --cmdline C:\\game.exe [options]\n       wemu --zip game.zip [--cmdline C:\\mnt\\game.exe] [options]\n       options: [--arg VALUE] [--cwd C:\\path] [--frontend headless|sdl2] [--frontend-fps N] [--sdl-ws 127.0.0.1:8765] [--max-insns N] [--breakpoint 0xADDR] [--screenshot out.png] [--replay script.txt|inline:wait,1;key,ENTER] [--record script.txt] [--state-interval SECONDS] [--trace] [--trace-after N] [--debug-on-crash] [--strict-hle-imports]\n       default: ZIP contents mount under C:\\mnt, cwd is the executable parent, unlimited instructions, screenshot /tmp/wemu.png; debug builds enable strict HLE imports"
     );
@@ -145,6 +149,26 @@ fn parse_args() -> Result<RunConfig, Error> {
                 );
                 cfg.frontend = FrontendKind::Sdl2;
             }
+            #[cfg(all(target_os = "linux", feature = "aot-profile"))]
+            "--profile" => {
+                let path = PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| Error::Cli("--profile needs a new file path".into()))?,
+                );
+                if path.exists() {
+                    return Err(Error::Cli(format!(
+                        "profile already exists: {}",
+                        path.display()
+                    )));
+                }
+                cfg.profile = Some(path);
+            }
+            #[cfg(all(target_os = "linux", feature = "aot"))]
+            "--aot-dir" => {
+                cfg.aot_dir = Some(PathBuf::from(args.next().ok_or_else(|| {
+                    Error::Cli("--aot-dir needs a trusted host build directory".into())
+                })?));
+            }
             "--trace" => cfg.trace = true,
             "--debug-on-crash" => cfg.debug_on_crash = true,
             "--strict-hle-imports" => cfg.strict_hle_imports = true,
@@ -173,6 +197,10 @@ fn parse_args() -> Result<RunConfig, Error> {
         }
     }
 
+    #[cfg(all(target_os = "linux", feature = "aot"))]
+    if cfg.zip.is_some() && cfg.aot_dir.is_some() {
+        return Err(Error::Cli("AOT requires a mounted PE executable".into()));
+    }
     if cfg.zip.is_some() && !cfg.mounts.is_empty() {
         usage();
         return Err(Error::Cli(

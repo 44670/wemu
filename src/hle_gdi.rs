@@ -1470,6 +1470,14 @@ fn get_object_common(emu: &mut Emulator) -> u32 {
     if count < BITMAP_OBJECT_SIZE {
         return 0;
     }
+    if emu
+        .memory
+        .check_range(out, BITMAP_OBJECT_SIZE as usize, "write")
+        .is_err()
+    {
+        emu.hle.last_error = ERROR_NOACCESS;
+        return 0;
+    }
     let surface = read_surface_info(emu, bitmap.surface).hle();
     emu.memory.write_u32(out, 0).hle();
     emu.memory.write_u32(out + 4, surface.width).hle();
@@ -1648,6 +1656,8 @@ fn gdi_glyphs(bytes: &[u8], char_width: i32) -> impl Iterator<Item = GdiGlyph> +
         if byte >= 0x80 && index + 1 < bytes.len() {
             index += 2;
             Some(GdiGlyph {
+                #[cfg(target_os = "none")]
+                pair: Some([byte, bytes[index - 1]]),
                 width: char_width * 2,
                 visible: true,
                 byte: b'?',
@@ -1655,6 +1665,8 @@ fn gdi_glyphs(bytes: &[u8], char_width: i32) -> impl Iterator<Item = GdiGlyph> +
         } else {
             index += 1;
             Some(GdiGlyph {
+                #[cfg(target_os = "none")]
+                pair: None,
                 width: char_width,
                 visible: byte != b' ',
                 byte,
@@ -1731,10 +1743,9 @@ fn draw_gdi_text(
                 emu,
                 surface,
                 dc.text_color,
-                glyph.byte,
+                glyph,
                 cursor_x,
                 y,
-                glyph.width,
                 metrics.height,
                 clip,
             );
@@ -1767,14 +1778,29 @@ fn draw_gdi_glyph_bitmap(
     emu: &mut Emulator,
     surface: SurfaceInfo,
     colorref: u32,
-    byte: u8,
+    glyph: GdiGlyph,
     x: i32,
     y: i32,
-    width: i32,
     height: i32,
     clip: Option<(i32, i32, i32, i32)>,
 ) {
-    let Some(rows) = seabios_glyph_8x8(byte) else {
+    let width = glyph.width;
+    #[cfg(target_os = "none")]
+    if emu.gdi_big5 {
+        if let Some(pair) = glyph.pair {
+            if let Some((left, top, right, bottom)) = glyph_bounds_clip(x, y, width, height, clip) {
+                crate::handheld::text::draw_pair(pair, width, height, |col, row| {
+                    let px = x.saturating_add(col);
+                    let py = y.saturating_add(row);
+                    if (left..right).contains(&px) && (top..bottom).contains(&py) {
+                        write_surface_pixel_colorref(emu, surface, px, py, colorref);
+                    }
+                });
+            }
+            return;
+        }
+    }
+    let Some(rows) = seabios_glyph_8x8(glyph.byte) else {
         draw_gdi_glyph_rect(emu, surface, colorref, x, y, width, height, clip);
         return;
     };

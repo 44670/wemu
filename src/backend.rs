@@ -1,3 +1,5 @@
+#[cfg(target_os = "none")]
+use crate::handheld::prelude::*;
 #[cfg(feature = "sdl2")]
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "sdl2")]

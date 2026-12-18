@@ -421,15 +421,32 @@ fn hle_multi_byte_to_wide_char(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let dst = arg(emu, 4);
     let cap = arg(emu, 5) as usize;
     let bytes = if cb < 0 {
+        if emu.memory.check_range(src, 1, "read").is_err() {
+            emu.hle.last_error = ERROR_NOACCESS;
+            ret(emu, 0);
+            return HleResult::Retn(24);
+        }
         let s = emu.memory.cstr_lossy(src, 4096).hle();
         let mut b = s.into_bytes();
         b.push(0);
         b
     } else {
-        emu.memory.read_bytes(src, cb as usize).hle()
+        match emu.memory.read_bytes_checked(src, cb as usize) {
+            Ok(b) => b,
+            Err(_) => {
+                emu.hle.last_error = ERROR_NOACCESS;
+                ret(emu, 0);
+                return HleResult::Retn(24);
+            }
+        }
     };
     let count = bytes.len().min(cap);
     if dst != 0 && cap != 0 {
+        if emu.memory.check_range(dst, count * 2, "write").is_err() {
+            emu.hle.last_error = ERROR_NOACCESS;
+            ret(emu, 0);
+            return HleResult::Retn(24);
+        }
         for (i, b) in bytes.iter().take(count).enumerate() {
             emu.memory.write_u16(dst + (i as u32 * 2), *b as u16).hle();
         }
@@ -446,8 +463,18 @@ fn hle_wide_char_to_multi_byte(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let dst = arg(emu, 4);
     let cap = arg(emu, 5) as usize;
     let s = if cch < 0 {
+        if emu.memory.check_range(src, 2, "read").is_err() {
+            emu.hle.last_error = ERROR_NOACCESS;
+            ret(emu, 0);
+            return HleResult::Retn(32);
+        }
         emu.memory.utf16z_lossy(src, 4096).hle()
     } else {
+        if emu.memory.check_range(src, cch as usize * 2, "read").is_err() {
+            emu.hle.last_error = ERROR_NOACCESS;
+            ret(emu, 0);
+            return HleResult::Retn(32);
+        }
         let mut units = Vec::new();
         for i in 0..cch as usize {
             units.push(emu.memory.read_u16(src + (i as u32 * 2)).hle());
@@ -460,7 +487,11 @@ fn hle_wide_char_to_multi_byte(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     }
     if dst != 0 && cap != 0 {
         let n = bytes.len().min(cap);
-        emu.memory.write_bytes(dst, &bytes[..n]).hle();
+        if emu.memory.write_bytes_checked(dst, &bytes[..n]).is_err() {
+            emu.hle.last_error = ERROR_NOACCESS;
+            ret(emu, 0);
+            return HleResult::Retn(32);
+        }
     }
     ret(emu, bytes.len() as u32);
     HleResult::Retn(32)

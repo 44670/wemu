@@ -1014,6 +1014,12 @@ fn flattened_legacy_root_path(raw_name: &str, path: &Path) -> Option<PathBuf> {
     Some(base)
 }
 
+#[cfg(target_os = "none")]
+fn case_insensitive_existing_path(path: &Path) -> Option<PathBuf> {
+    path.exists().then(|| path.to_path_buf())
+}
+
+#[cfg(not(target_os = "none"))]
 fn case_insensitive_existing_path(path: &Path) -> Option<PathBuf> {
     use std::path::Component;
 

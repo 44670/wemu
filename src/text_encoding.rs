@@ -1,3 +1,5 @@
+#[cfg(target_os = "none")]
+use crate::handheld::prelude::*;
 // Win32 "A" APIs use the process ANSI code page. wemu does not model code pages
 // yet, so this module provides one explicit lossy single-byte ANSI boundary.
 

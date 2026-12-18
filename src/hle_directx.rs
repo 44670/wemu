@@ -599,7 +599,7 @@ pub fn surface_rgba_rect(
             })
             .ok_or_else(|| Error::Hle(format!("surface RGBA readback address overflow {surf:08x}")))?;
         let row_bytes = width as usize * bytes_per_pixel;
-        let bytes = emu.memory.read_bytes(src, row_bytes)?;
+        let bytes = emu.memory.read_slice(src, row_bytes)?;
         let dst_row = &mut out[row * width as usize * 4..(row + 1) * width as usize * 4];
         match surface.bpp {
             0..=8 => {

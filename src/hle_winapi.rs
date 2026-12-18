@@ -262,6 +262,8 @@ struct GdiTextLine {
 
 #[derive(Clone, Copy)]
 struct GdiGlyph {
+    #[cfg(target_os = "none")]
+    pair: Option<[u8; 2]>,
     width: i32,
     visible: bool,
     byte: u8,

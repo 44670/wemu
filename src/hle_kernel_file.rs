@@ -98,9 +98,15 @@ fn hle_read_file(emu: &mut Emulator, _: &HleEntry) -> HleResult {
             return HleResult::Retn(20);
         }
     };
-    emu.memory.write_bytes(buf, &tmp[..read]).hle();
-    if read_out != 0 {
-        emu.memory.write_u32(read_out, read as u32).hle();
+    if emu.memory.write_bytes_checked(buf, &tmp[..read]).is_err() {
+        emu.hle.last_error = ERROR_NOACCESS;
+        ret(emu, 0);
+        return HleResult::Retn(20);
+    }
+    if read_out != 0 && emu.memory.write_u32_checked(read_out, read as u32).is_err() {
+        emu.hle.last_error = ERROR_NOACCESS;
+        ret(emu, 0);
+        return HleResult::Retn(20);
     }
     ret(emu, 1);
     HleResult::Retn(20)
@@ -113,7 +119,14 @@ fn hle_write_file(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let buf = arg(emu, 1);
     let len = arg(emu, 2) as usize;
     let written_out = arg(emu, 3);
-    let data = emu.memory.read_bytes(buf, len).hle();
+    let data = match emu.memory.read_bytes_checked(buf, len) {
+        Ok(data) => data,
+        Err(_) => {
+            emu.hle.last_error = ERROR_NOACCESS;
+            ret(emu, 0);
+            return HleResult::Retn(20);
+        }
+    };
     let written = match emu.hle.handle_mut(h) {
         Some(Handle::File(file)) => match file.write(data) {
             FileWriteResult::Ready(Ok(written)) => written,
@@ -141,8 +154,10 @@ fn hle_write_file(emu: &mut Emulator, _: &HleEntry) -> HleResult {
         },
         _ => len,
     };
-    if written_out != 0 {
-        emu.memory.write_u32(written_out, written as u32).hle();
+    if written_out != 0 && emu.memory.write_u32_checked(written_out, written as u32).is_err() {
+        emu.hle.last_error = ERROR_NOACCESS;
+        ret(emu, 0);
+        return HleResult::Retn(20);
     }
     ret(emu, 1);
     HleResult::Retn(20)
@@ -1024,8 +1039,10 @@ fn hle_get_module_file_name_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let dst = arg(emu, 1);
     let len = arg(emu, 2) as usize;
     let name = emu.hle.module_file_name.as_str();
-    if dst != 0 && len != 0 {
-        emu.memory.write_cstr(dst, name, len).hle();
+    if dst != 0 && len != 0 && emu.memory.write_cstr_checked(dst, name, len).is_err() {
+        emu.hle.last_error = ERROR_NOACCESS;
+        ret(emu, 0);
+        return HleResult::Retn(12);
     }
     ret(emu, name.len() as u32);
     HleResult::Retn(12)
@@ -1037,8 +1054,10 @@ fn hle_get_module_file_name_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let dst = arg(emu, 1);
     let len = arg(emu, 2) as usize;
     let name = emu.hle.module_file_name.as_str();
-    if dst != 0 && len != 0 {
-        emu.memory.write_utf16z(dst, name, len).hle();
+    if dst != 0 && len != 0 && emu.memory.write_utf16z_checked(dst, name, len).is_err() {
+        emu.hle.last_error = ERROR_NOACCESS;
+        ret(emu, 0);
+        return HleResult::Retn(12);
     }
     ret(emu, name.encode_utf16().count() as u32);
     HleResult::Retn(12)
@@ -1568,11 +1587,79 @@ fn open_file_mapping_common(emu: &mut Emulator, name: &str) -> u32 {
 #[cfg(test)]
 mod kernel_file_tests {
     use super::{
-        delete_file_impl, get_file_attributes_impl, move_file_impl, set_file_pointer_distance,
-        INVALID_HANDLE_VALUE,
+        delete_file_impl, get_file_attributes_impl, hle_get_module_file_name_a, hle_read_file,
+        hle_write_file, move_file_impl, set_file_pointer_distance, FileOpen, Hle, HleCallback,
+        HleEntry, HleResult, ERROR_NOACCESS, INVALID_HANDLE_VALUE,
     };
-    use super::{FileOpen, Hle};
+    use crate::cpu::Reg;
+    use crate::memory::PagePerm;
+    use crate::Emulator;
     use std::fs;
+
+    const TEST_STACK: u32 = 0x0001_0000;
+
+    fn prepare_stack(emu: &mut Emulator, args: &[u32]) {
+        if !emu.memory.is_mapped(TEST_STACK, PagePerm::READ) {
+            emu.memory
+                .map(TEST_STACK, 0x3000, PagePerm::READ | PagePerm::WRITE)
+                .unwrap();
+        }
+        emu.cpu.set_reg(Reg::Esp, TEST_STACK);
+        emu.memory.write_u32(TEST_STACK, 0x0040_0000).unwrap();
+        for (index, value) in args.iter().enumerate() {
+            emu.memory
+                .write_u32(TEST_STACK + 4 + index as u32 * 4, *value)
+                .unwrap();
+        }
+    }
+
+    fn test_entry(callback: HleCallback) -> HleEntry {
+        HleEntry {
+            addr: 0,
+            dll: "test.dll",
+            name: "test",
+            callback,
+        }
+    }
+
+    #[test]
+    fn read_file_bad_buffer_fails_with_error_noaccess() {
+        let mut emu = Emulator::new();
+        emu.hle.add_virtual_file("C:\\Data\\v.dat", b"data");
+        let handle = match emu.hle.open_file_handle("C:\\Data\\v.dat", 0x8000_0000, 3) {
+            FileOpen::Opened(handle) => handle,
+            FileOpen::Failed(err) => panic!("virtual file open failed: {err}"),
+        };
+        prepare_stack(&mut emu, &[handle, 0x5000_0000, 4, 0]);
+        let entry = test_entry(hle_read_file);
+        let result = hle_read_file(&mut emu, &entry);
+        assert!(matches!(result, HleResult::Retn(20)));
+        assert_eq!(emu.cpu.reg(Reg::Eax), 0);
+        assert_eq!(emu.hle.last_error, ERROR_NOACCESS);
+    }
+
+    #[test]
+    fn write_file_bad_buffer_fails_with_error_noaccess() {
+        let mut emu = Emulator::new();
+        prepare_stack(&mut emu, &[0x1234, 0x5000_0000, 4, 0]);
+        let entry = test_entry(hle_write_file);
+        let result = hle_write_file(&mut emu, &entry);
+        assert!(matches!(result, HleResult::Retn(20)));
+        assert_eq!(emu.cpu.reg(Reg::Eax), 0);
+        assert_eq!(emu.hle.last_error, ERROR_NOACCESS);
+    }
+
+    #[test]
+    fn get_module_file_name_bad_buffer_fails_with_error_noaccess() {
+        let mut emu = Emulator::new();
+        emu.hle.module_file_name = "C:\\game.exe".to_string();
+        prepare_stack(&mut emu, &[0, 0x5000_0000, 260]);
+        let entry = test_entry(hle_get_module_file_name_a);
+        let result = hle_get_module_file_name_a(&mut emu, &entry);
+        assert!(matches!(result, HleResult::Retn(12)));
+        assert_eq!(emu.cpu.reg(Reg::Eax), 0);
+        assert_eq!(emu.hle.last_error, ERROR_NOACCESS);
+    }
 
     #[test]
     fn set_file_pointer_null_high_uses_signed_long_distance() {

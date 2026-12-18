@@ -1,3 +1,5 @@
+#[cfg(target_os = "none")]
+use crate::handheld::prelude::*;
 use crate::memory::Memory;
 use crate::{Error, Result};
 
@@ -48,11 +50,84 @@ impl Reg {
     }
 }
 
+// Interpreted conditions usually need only one flag. ARM AOT has fewer
+// registers to carry values around a loop, so keep the five eager bits in
+// one word there. Status conversions in the interpreter are identities.
+#[cfg(all(wemu_aot_codegen, target_arch = "arm"))]
+type StoredStatus = u32;
+#[cfg(not(all(wemu_aot_codegen, target_arch = "arm")))]
+type StoredStatus = Status;
+
+#[derive(Clone, Copy)]
+struct Status {
+    carry: bool,
+    auxiliary: bool,
+    zero: bool,
+    sign: bool,
+    overflow: bool,
+}
+
+impl From<u32> for Status {
+    #[inline(always)]
+    fn from(word: u32) -> Self {
+        Self {
+            carry: word & FLAG_CF != 0,
+            auxiliary: word & FLAG_AF != 0,
+            zero: word & FLAG_ZF != 0,
+            sign: word & FLAG_SF != 0,
+            overflow: word & FLAG_OF != 0,
+        }
+    }
+}
+
+impl From<Status> for u32 {
+    #[inline(always)]
+    fn from(status: Status) -> Self {
+        u32::from(status.carry) * FLAG_CF
+            | u32::from(status.auxiliary) * FLAG_AF
+            | u32::from(status.zero) * FLAG_ZF
+            | u32::from(status.sign) * FLAG_SF
+            | u32::from(status.overflow) * FLAG_OF
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Flags {
+    control: u32,
+    status: StoredStatus,
+    // Save the full result to avoid a byte extension on each ALU operation.
+    // Only the low byte is used when PF is observed.
+    parity_source: u32,
+}
+
+impl Flags {
+    // Raw frame transfer must preserve every bit on a guard or budget miss.
+    #[inline(always)]
+    fn from_word(word: u32) -> Self {
+        Self {
+            control: word & !ARITHMETIC_FLAGS,
+            status: StoredStatus::from(word & (ARITHMETIC_FLAGS & !FLAG_PF)),
+            // Explicit writes use 0 for even parity and 1 for odd parity.
+            parity_source: u32::from(word & FLAG_PF == 0),
+        }
+    }
+
+    #[inline(always)]
+    fn even_parity(self) -> bool {
+        (self.parity_source as u8).count_ones() & 1 == 0
+    }
+
+    #[inline(always)]
+    fn word(self) -> u32 {
+        self.control | u32::from(self.status) | u32::from(self.even_parity()) * FLAG_PF
+    }
+}
+
 #[derive(Clone)]
 pub struct Cpu {
     regs: [u32; 8],
     pub eip: u32,
-    pub eflags: u32,
+    flags: Flags,
     seg: [u16; 6],
     seg_base: [u32; 6],
     x87: Vec<f64>,
@@ -83,6 +158,38 @@ pub enum StepOutcome {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Prefixes(u8);
+
+// Keep the original prefix match directly in Cpu::step. Offline code
+// supplies the same match with a known byte and a different terminal arm.
+macro_rules! decode_byte {
+    ($prefixes:ident, $byte:expr, $op:ident => $execute:expr) => {
+        match $byte {
+            // Operand-size override selects 16-bit operands in this 32-bit emulator.
+            0x66 => $prefixes.set_op16(),
+            // Address-size override is recorded and rejected when decoding ModR/M.
+            0x67 => $prefixes.set_addr16(),
+            // REPNE/REPNZ controls repeated CMPS/SCAS string comparisons.
+            0xf2 => $prefixes.set_rep(RepPrefix::Repne),
+            // REP/REPE/REPZ controls repeated string operations.
+            0xf3 => $prefixes.set_rep(RepPrefix::Repe),
+            // ES segment override.
+            0x26 => $prefixes.set_seg(0),
+            // CS segment override.
+            0x2e => $prefixes.set_seg(1),
+            // SS segment override.
+            0x36 => $prefixes.set_seg(2),
+            // DS segment override.
+            0x3e => $prefixes.set_seg(3),
+            // FS segment override.
+            0x64 => $prefixes.set_seg(4),
+            // GS segment override.
+            0x65 => $prefixes.set_seg(5),
+            // LOCK is accepted but ignored because execution is single-threaded.
+            0xf0 => {}
+            $op => $execute,
+        }
+    };
+}
 
 impl Prefixes {
     const OP16: u8 = 1 << 0;
@@ -160,12 +267,34 @@ struct ModRm {
     rm: Rm,
 }
 
+#[cfg(all(
+    any(target_os = "linux", target_os = "none"),
+    feature = "aot",
+    not(debug_assertions)
+))]
+impl Cpu {
+    pub(crate) fn aot_frame(&self) -> crate::aot_abi::Frame {
+        crate::aot_abi::Frame {
+            regs: self.regs,
+            eip: self.eip,
+            eflags: self.eflags(),
+            segment_bases: self.seg_base,
+        }
+    }
+
+    pub(crate) fn finish_aot(&mut self, frame: &crate::aot_abi::Frame) {
+        self.regs = frame.regs;
+        self.eip = frame.eip;
+        self.flags = Flags::from_word(frame.eflags);
+    }
+}
+
 impl Cpu {
     pub fn new() -> Self {
         Self {
             regs: [0; 8],
             eip: 0,
-            eflags: 0x2,
+            flags: Flags::from_word(0x2),
             seg: [0; 6],
             seg_base: [0; 6],
             x87: Vec::new(),
@@ -188,8 +317,15 @@ impl Cpu {
         self.regs[reg as usize] = value;
     }
 
+    /// Read the architectural EFLAGS word, including deferred parity.
+    #[inline(always)]
+    pub fn eflags(&self) -> u32 {
+        self.flags.word()
+    }
+
+    /// Write the architectural EFLAGS word with reserved bit 1 set.
     pub fn set_eflags(&mut self, value: u32) {
-        self.eflags = value | 0x2;
+        self.flags = Flags::from_word(value | 0x2);
     }
 
     pub fn set_segment_base(&mut self, seg: usize, base: u32) {
@@ -216,31 +352,7 @@ impl Cpu {
         let start_eip = self.eip;
         loop {
             let b = self.fetch_u8(mem)?;
-            match b {
-                // Operand-size override selects 16-bit operands in this 32-bit emulator.
-                0x66 => prefixes.set_op16(),
-                // Address-size override is recorded and rejected when decoding ModR/M.
-                0x67 => prefixes.set_addr16(),
-                // REPNE/REPNZ controls repeated CMPS/SCAS string comparisons.
-                0xf2 => prefixes.set_rep(RepPrefix::Repne),
-                // REP/REPE/REPZ controls repeated string operations.
-                0xf3 => prefixes.set_rep(RepPrefix::Repe),
-                // ES segment override.
-                0x26 => prefixes.set_seg(0),
-                // CS segment override.
-                0x2e => prefixes.set_seg(1),
-                // SS segment override.
-                0x36 => prefixes.set_seg(2),
-                // DS segment override.
-                0x3e => prefixes.set_seg(3),
-                // FS segment override.
-                0x64 => prefixes.set_seg(4),
-                // GS segment override.
-                0x65 => prefixes.set_seg(5),
-                // LOCK is accepted but ignored because execution is single-threaded.
-                0xf0 => {}
-                op => return self.exec_opcode(mem, prefixes, op, start_eip),
-            }
+            decode_byte!(prefixes, b, op => return self.exec_opcode(mem, prefixes, op, start_eip));
         }
     }
 
@@ -404,18 +516,18 @@ impl Cpu {
             0x40..=0x47 => {
                 let reg = Reg::from_u3(op - 0x40);
                 let old = self.read_reg_width(reg, width);
-                let keep_cf = self.eflags & FLAG_CF;
+                let keep_cf = self.flag(FLAG_CF);
                 let res = self.add(old, 1, width, false);
-                self.eflags = (self.eflags & !FLAG_CF) | keep_cf;
+                self.set_flag(FLAG_CF, keep_cf);
                 self.write_reg_width(reg, width, res);
             }
             // DEC r16/r32 preserves CF.
             0x48..=0x4f => {
                 let reg = Reg::from_u3(op - 0x48);
                 let old = self.read_reg_width(reg, width);
-                let keep_cf = self.eflags & FLAG_CF;
+                let keep_cf = self.flag(FLAG_CF);
                 let res = self.sub(old, 1, width, false);
-                self.eflags = (self.eflags & !FLAG_CF) | keep_cf;
+                self.set_flag(FLAG_CF, keep_cf);
                 self.write_reg_width(reg, width, res);
             }
             // PUSH r32.
@@ -622,9 +734,12 @@ impl Cpu {
                 }
             }
             // PUSHF pushes EFLAGS with the reserved bit set.
-            0x9c => self.push_u32(mem, self.eflags | 0x2)?,
+            0x9c => self.push_u32(mem, self.eflags() | 0x2)?,
             // POPF restores writable EFLAGS bits and keeps reserved bit set.
-            0x9d => self.eflags = (self.pop_u32(mem)? | 0x2) & !0xffc0_0000,
+            0x9d => {
+                let value = self.pop_u32(mem)?;
+                self.set_eflags(value & !0xffc0_0000);
+            }
             // MOV AL,moffs8.
             0xa0 => {
                 let raw = self.fetch_u32(mem)?;
@@ -809,7 +924,14 @@ impl Cpu {
             // CMC complements carry.
             0xf5 => self.set_flag(FLAG_CF, !self.flag(FLAG_CF)),
             // Group 3 TEST/NOT/NEG/MUL/IMUL/DIV/IDIV.
-            0xf6 | 0xf7 => self.exec_group_f6(mem, prefixes, op)?,
+            0xf6 | 0xf7 => {
+                if let Err(error) = self.exec_group_f6(mem, prefixes, op) {
+                    // #DE is a fault. Retry at the first prefix, even when
+                    // the decoder has already consumed a displacement.
+                    self.eip = start_eip;
+                    return Err(error);
+                }
+            }
             // CLC clears carry.
             0xf8 => self.set_flag(FLAG_CF, false),
             // STC sets carry.
@@ -829,6 +951,7 @@ impl Cpu {
         Ok(StepOutcome::Continue)
     }
 
+    #[cfg_attr(wemu_aot_codegen, inline(always))]
     fn exec_0f(&mut self, mem: &mut Memory, prefixes: Prefixes) -> Result<()> {
         let op = self.fetch_u8(mem)?;
         let start_eip = self.eip.wrapping_sub(2);
@@ -1096,6 +1219,7 @@ impl Cpu {
         Ok(())
     }
 
+    #[cfg_attr(wemu_aot_codegen, inline(always))]
     fn exec_group1(&mut self, mem: &mut Memory, prefixes: Prefixes, op: u8) -> Result<()> {
         let bits = if op == 0x80 {
             8
@@ -1138,6 +1262,7 @@ impl Cpu {
         Ok(())
     }
 
+    #[cfg_attr(wemu_aot_codegen, inline(always))]
     fn exec_group_f6(&mut self, mem: &mut Memory, prefixes: Prefixes, op: u8) -> Result<()> {
         let bits = if op == 0xf6 {
             8
@@ -1218,6 +1343,7 @@ impl Cpu {
         Ok(())
     }
 
+    #[cfg_attr(wemu_aot_codegen, inline(always))]
     fn exec_group_ff(
         &mut self,
         mem: &mut Memory,
@@ -1237,17 +1363,17 @@ impl Cpu {
             // FE/FF /0 INC r/m preserves CF.
             (0xfe, 0) | (0xff, 0) => {
                 let old = self.read_rm(mem, modrm.rm, bits)?;
-                let keep_cf = self.eflags & FLAG_CF;
+                let keep_cf = self.flag(FLAG_CF);
                 let v = self.add(old, 1, bits, false);
-                self.eflags = (self.eflags & !FLAG_CF) | keep_cf;
+                self.set_flag(FLAG_CF, keep_cf);
                 self.write_rm(mem, modrm.rm, bits, v)?;
             }
             // FE/FF /1 DEC r/m preserves CF.
             (0xfe, 1) | (0xff, 1) => {
                 let old = self.read_rm(mem, modrm.rm, bits)?;
-                let keep_cf = self.eflags & FLAG_CF;
+                let keep_cf = self.flag(FLAG_CF);
                 let v = self.sub(old, 1, bits, false);
-                self.eflags = (self.eflags & !FLAG_CF) | keep_cf;
+                self.set_flag(FLAG_CF, keep_cf);
                 self.write_rm(mem, modrm.rm, bits, v)?;
             }
             // FF /2 CALL r/m32.
@@ -1278,6 +1404,7 @@ impl Cpu {
         Ok(())
     }
 
+    #[cfg_attr(wemu_aot_codegen, inline(always))]
     fn exec_shift_group(&mut self, mem: &mut Memory, prefixes: Prefixes, op: u8) -> Result<()> {
         let bits = if op == 0xc0 || op == 0xd0 || op == 0xd2 {
             8
@@ -1305,6 +1432,7 @@ impl Cpu {
         Ok(())
     }
 
+    #[cfg_attr(wemu_aot_codegen, inline(always))]
     fn exec_double_shift(
         &mut self,
         mem: &mut Memory,
@@ -1357,6 +1485,7 @@ impl Cpu {
         self.write_rm(mem, modrm.rm, bits, value)
     }
 
+    #[cfg_attr(wemu_aot_codegen, inline(always))]
     fn exec_string(&mut self, mem: &mut Memory, prefixes: Prefixes, op: u8) -> Result<()> {
         let elem = match op {
             0xa5 | 0xa7 | 0xab | 0xad | 0xaf => {
@@ -2403,39 +2532,42 @@ impl Cpu {
         Ok(())
     }
 
+    #[cfg_attr(wemu_aot_codegen, inline(always))]
     fn exec_div(&mut self, mem: &mut Memory, rm: Rm, bits: u32, signed: bool) -> Result<()> {
         let divisor = self.read_rm(mem, rm, bits)?;
-        if divisor == 0 {
-            return Err(Error::Cpu(format!("divide by zero at {:08x}", self.eip)));
-        }
-        if signed {
-            if bits == 32 {
-                let dividend = ((self.reg(Reg::Edx) as u64) << 32) | self.reg(Reg::Eax) as u64;
-                let q = (dividend as i64) / (divisor as i32 as i64);
-                let r = (dividend as i64) % (divisor as i32 as i64);
-                self.set_reg(Reg::Eax, q as u32);
-                self.set_reg(Reg::Edx, r as u32);
-            } else {
-                let dividend = (((self.read_reg_width(Reg::Edx, 16) as u32) << 16)
-                    | self.read_reg_width(Reg::Eax, 16)) as i32;
-                let q = dividend / divisor as i16 as i32;
-                let r = dividend % divisor as i16 as i32;
-                self.write_reg_width(Reg::Eax, 16, q as u32);
-                self.write_reg_width(Reg::Edx, 16, r as u32);
-            }
-        } else if bits == 32 {
-            let dividend = ((self.reg(Reg::Edx) as u64) << 32) | self.reg(Reg::Eax) as u64;
-            self.set_reg(Reg::Eax, (dividend / divisor as u64) as u32);
-            self.set_reg(Reg::Edx, (dividend % divisor as u64) as u32);
+        // Byte divides consume AX. Wider forms concatenate DX:AX or EDX:EAX.
+        let dividend = if bits == 8 {
+            u64::from(self.read_reg_width(Reg::Eax, 16))
         } else {
-            let dividend = ((self.read_reg_width(Reg::Edx, 16) as u32) << 16)
-                | self.read_reg_width(Reg::Eax, 16);
-            self.write_reg_width(Reg::Eax, 16, dividend / divisor);
-            self.write_reg_width(Reg::Edx, 16, dividend % divisor);
+            (u64::from(self.read_reg_width(Reg::Edx, bits)) << bits)
+                | u64::from(self.read_reg_width(Reg::Eax, bits))
+        };
+        let Some((quotient, remainder)) = divide(dividend, divisor, bits, signed) else {
+            // No destination changes on #DE. In offline code the interpreter
+            // re-enters at this instruction and owns the diagnostic.
+            #[cfg(wemu_aot_codegen)]
+            return Err(Error::DivideFault);
+            #[cfg(not(wemu_aot_codegen))]
+            {
+                let reason = if divisor == 0 {
+                    "divide by zero"
+                } else {
+                    "divide overflow"
+                };
+                return Err(Error::Cpu(String::from(reason)));
+            }
+        };
+        if bits == 8 {
+            self.set_reg8(0, quotient as u8);
+            self.set_reg8(4, remainder as u8);
+        } else {
+            self.write_reg_width(Reg::Eax, bits, quotient);
+            self.write_reg_width(Reg::Edx, bits, remainder);
         }
         Ok(())
     }
 
+    #[cfg_attr(wemu_aot_codegen, inline(always))]
     fn shift_op(&mut self, value: u32, count: u8, bits: u32, op: u8) -> Result<u32> {
         let mask = width_mask(bits);
         let v = value & mask;
@@ -2515,6 +2647,7 @@ impl Cpu {
         Ok(res)
     }
 
+    #[cfg_attr(wemu_aot_codegen, inline(always))]
     fn exec_bit_test_modify(
         &mut self,
         mem: &mut Memory,
@@ -3053,6 +3186,9 @@ impl Cpu {
 
     #[inline(always)]
     fn fetch_u8(&mut self, mem: &Memory) -> Result<u8> {
+        #[cfg(wemu_aot_codegen)]
+        let v = mem.operand(self.eip) as u8;
+        #[cfg(not(wemu_aot_codegen))]
         let v = mem.read_u8(self.eip)?;
         self.eip = self.eip.wrapping_add(1);
         Ok(v)
@@ -3065,6 +3201,9 @@ impl Cpu {
 
     #[inline(always)]
     fn fetch_u16(&mut self, mem: &Memory) -> Result<u16> {
+        #[cfg(wemu_aot_codegen)]
+        let v = mem.operand(self.eip) as u16;
+        #[cfg(not(wemu_aot_codegen))]
         let v = mem.read_u16(self.eip)?;
         self.eip = self.eip.wrapping_add(2);
         Ok(v)
@@ -3072,6 +3211,9 @@ impl Cpu {
 
     #[inline(always)]
     fn fetch_u32(&mut self, mem: &Memory) -> Result<u32> {
+        #[cfg(wemu_aot_codegen)]
+        let v = mem.operand(self.eip) as u32;
+        #[cfg(not(wemu_aot_codegen))]
         let v = mem.read_u32(self.eip)?;
         self.eip = self.eip.wrapping_add(4);
         Ok(v)
@@ -3142,15 +3284,17 @@ impl Cpu {
     #[inline(always)]
     fn sub(&mut self, lhs: u32, rhs: u32, bits: u32, borrow: bool) -> u32 {
         let mask = width_mask(bits);
-        let b = borrow as u32;
-        let rhsb = (rhs & mask).wrapping_add(b);
-        let res = lhs.wrapping_sub(rhsb) & mask;
+        let lhs = lhs & mask;
+        let rhs = rhs & mask;
+        let res = lhs.wrapping_sub(rhs).wrapping_sub(u32::from(borrow)) & mask;
+        // SBB borrows on equality when CF is set. Adding CF to the operand
+        // first can wrap at u32::MAX and loses the original nibble and sign.
         self.set_arithmetic_flags(
             res,
             bits,
-            (lhs & mask) < rhsb,
-            ((lhs ^ rhsb ^ res) & 0x10) != 0,
-            (((lhs ^ rhsb) & (lhs ^ res)) & sign_bit(bits)) != 0,
+            if borrow { lhs <= rhs } else { lhs < rhs },
+            ((lhs ^ rhs ^ res) & 0x10) != 0,
+            (((lhs ^ rhs) & (lhs ^ res)) & sign_bit(bits)) != 0,
         );
         res
     }
@@ -3169,27 +3313,28 @@ impl Cpu {
         auxiliary: bool,
         overflow: bool,
     ) {
-        self.eflags &= !ARITHMETIC_FLAGS;
-        self.eflags |= arithmetic_szp(res, bits);
-        self.eflags |= u32::from(carry) * FLAG_CF;
-        self.eflags |= u32::from(auxiliary) * FLAG_AF;
-        self.eflags |= u32::from(overflow) * FLAG_OF;
-        self.eflags |= 0x2;
+        let masked = res & width_mask(bits);
+        self.flags.status = Status {
+            carry,
+            auxiliary,
+            zero: masked == 0,
+            sign: masked & sign_bit(bits) != 0,
+            overflow,
+        }
+        .into();
+        self.flags.parity_source = res;
+        self.flags.control |= 2;
     }
 
     #[inline(always)]
     fn set_shift_result_flags(&mut self, res: u32, bits: u32) {
-        self.set_szp_flags(res, bits);
-        self.set_flag(FLAG_OF, false);
-        self.set_flag(FLAG_AF, false);
+        self.set_arithmetic_flags(res, bits, self.flag(FLAG_CF), false, false);
     }
 
     #[inline(always)]
     fn set_szp_flags(&mut self, res: u32, bits: u32) {
-        let masked = res & width_mask(bits);
-        self.eflags &= !(FLAG_ZF | FLAG_SF | FLAG_PF);
-        self.eflags |= arithmetic_szp(masked, bits);
-        self.eflags |= 0x2;
+        let status = Status::from(self.flags.status);
+        self.set_arithmetic_flags(res, bits, status.carry, status.auxiliary, status.overflow);
     }
 
     #[inline(always)]
@@ -3260,17 +3405,33 @@ impl Cpu {
 
     #[inline(always)]
     fn flag(&self, flag: u32) -> bool {
-        (self.eflags & flag) != 0
+        let status = Status::from(self.flags.status);
+        match flag {
+            FLAG_CF => status.carry,
+            FLAG_PF => self.flags.even_parity(),
+            FLAG_AF => status.auxiliary,
+            FLAG_ZF => status.zero,
+            FLAG_SF => status.sign,
+            FLAG_OF => status.overflow,
+            _ => self.flags.control & flag != 0,
+        }
     }
 
     #[inline(always)]
     fn set_flag(&mut self, flag: u32, value: bool) {
-        if value {
-            self.eflags |= flag;
-        } else {
-            self.eflags &= !flag;
+        let mut status = Status::from(self.flags.status);
+        match flag {
+            FLAG_CF => status.carry = value,
+            FLAG_PF => self.flags.parity_source = u32::from(!value),
+            FLAG_AF => status.auxiliary = value,
+            FLAG_ZF => status.zero = value,
+            FLAG_SF => status.sign = value,
+            FLAG_OF => status.overflow = value,
+            _ if value => self.flags.control |= flag,
+            _ => self.flags.control &= !flag,
         }
-        self.eflags |= 0x2;
+        self.flags.status = status.into();
+        self.flags.control |= 2;
     }
 
     fn unsupported<T>(&self, op: u8, start_eip: u32) -> Result<T> {
@@ -3320,14 +3481,6 @@ fn sign_bit(bits: u32) -> u32 {
 }
 
 #[inline(always)]
-fn arithmetic_szp(result: u32, bits: u32) -> u32 {
-    let masked = result & width_mask(bits);
-    u32::from(masked == 0) * FLAG_ZF
-        | u32::from(masked & sign_bit(bits) != 0) * FLAG_SF
-        | u32::from((masked as u8).count_ones() % 2 == 0) * FLAG_PF
-}
-
-#[inline(always)]
 fn mask_width(value: u32, bits: u32) -> u32 {
     value & width_mask(bits)
 }
@@ -3339,6 +3492,29 @@ fn sign_width(value: u32, bits: u32) -> u32 {
         16 => value as u16 as i16 as i32 as u32,
         32 => value,
         _ => unreachable!(),
+    }
+}
+
+// Return a result only if the quotient fits the requested guest width.
+// checked_div also covers the signed host MIN / -1 overflow case.
+#[cfg_attr(wemu_aot_codegen, inline(always))]
+fn divide(dividend: u64, divisor: u32, bits: u32, signed: bool) -> Option<(u32, u32)> {
+    if signed {
+        let shift = 64 - bits * 2;
+        let lhs = ((dividend << shift) as i64) >> shift;
+        let rhs = i64::from(sign_width(divisor, bits) as i32);
+        let q = lhs.checked_div(rhs)?;
+        if q != i64::from(sign_width(q as u32, bits) as i32) {
+            return None;
+        }
+        Some((q as u32, lhs.checked_rem(rhs)? as u32))
+    } else {
+        let rhs = u64::from(divisor);
+        let q = dividend.checked_div(rhs)?;
+        if q > u64::from(width_mask(bits)) {
+            return None;
+        }
+        Some((q as u32, dividend.checked_rem(rhs)? as u32))
     }
 }
 
@@ -3431,6 +3607,52 @@ mod tests {
     }
 
     #[test]
+    fn eflags_round_trip_and_single_bit_writes() {
+        let mut cpu = Cpu::new();
+        for low in 0..=0xfff {
+            let word = 0xada5_b000 | low;
+            let status = Status::from(word);
+            assert_eq!(u32::from(status), word & (ARITHMETIC_FLAGS & !FLAG_PF));
+            cpu.flags = Flags::from_word(word);
+            assert_eq!(cpu.eflags(), word);
+            for mask in [
+                FLAG_CF, FLAG_PF, FLAG_AF, FLAG_ZF, FLAG_SF, FLAG_TF, FLAG_IF, FLAG_DF, FLAG_OF,
+            ] {
+                let set = word & mask != 0;
+                assert_eq!(cpu.flag(mask), set);
+                cpu.set_flag(mask, !set);
+                assert_eq!(cpu.eflags(), (word ^ mask) | 2);
+                cpu.set_flag(mask, set);
+                assert_eq!(cpu.eflags(), word | 2);
+            }
+        }
+    }
+
+    #[test]
+    fn parity_tracks_only_the_last_result_byte() {
+        let mut cpu = Cpu::new();
+        for low in 0..=255 {
+            let expected = (0..8).fold(true, |even, bit| even ^ (low & (1 << bit) != 0));
+            for bits in [8, 16, 32] {
+                cpu.set_logic_flags(0x100 | low, bits);
+                assert_eq!(cpu.cond(0xa), expected);
+                assert_eq!(cpu.cond(0xb), !expected);
+                cpu.set_flag(FLAG_CF, true);
+                assert_eq!(cpu.eflags() & FLAG_PF != 0, expected);
+                cpu.set_flag(FLAG_PF, !expected);
+                assert_eq!(cpu.flag(FLAG_PF), !expected);
+            }
+        }
+    }
+
+    fn expected_szp(result: u32, bits: u32) -> u32 {
+        let masked = result & width_mask(bits);
+        u32::from(masked == 0) * FLAG_ZF
+            | u32::from(masked & sign_bit(bits) != 0) * FLAG_SF
+            | u32::from((masked as u8).count_ones() % 2 == 0) * FLAG_PF
+    }
+
+    #[test]
     fn combined_arithmetic_flag_write_matches_i386_formulas() {
         let values = [
             0,
@@ -3453,34 +3675,41 @@ mod tests {
                 for rhs in values {
                     for carry in [false, true] {
                         let mut cpu = Cpu::new();
-                        cpu.eflags |= FLAG_IF | FLAG_DF | FLAG_TF;
+                        cpu.set_eflags(cpu.eflags() | FLAG_IF | FLAG_DF | FLAG_TF);
                         let wide = (lhs & mask) as u64 + (rhs & mask) as u64 + u64::from(carry);
                         let result = wide as u32 & mask;
                         cpu.add(lhs, rhs, bits, carry);
-                        let expected = arithmetic_szp(result, bits)
+                        let expected = expected_szp(result, bits)
                             | u32::from(wide > mask as u64) * FLAG_CF
                             | u32::from(((lhs ^ rhs ^ result) & 0x10) != 0) * FLAG_AF
                             | u32::from(((!(lhs ^ rhs) & (lhs ^ result)) & sign_bit(bits)) != 0)
                                 * FLAG_OF;
-                        assert_eq!(cpu.eflags & ARITHMETIC_FLAGS, expected);
+                        assert_eq!(cpu.eflags() & ARITHMETIC_FLAGS, expected);
                         assert_eq!(
-                            cpu.eflags & (FLAG_IF | FLAG_DF | FLAG_TF),
+                            cpu.eflags() & (FLAG_IF | FLAG_DF | FLAG_TF),
                             FLAG_IF | FLAG_DF | FLAG_TF
                         );
 
                         let mut cpu = Cpu::new();
-                        cpu.eflags |= FLAG_IF | FLAG_DF | FLAG_TF;
-                        let rhsb = (rhs & mask).wrapping_add(u32::from(carry));
-                        let result = lhs.wrapping_sub(rhsb) & mask;
-                        cpu.sub(lhs, rhs, bits, carry);
-                        let expected = arithmetic_szp(result, bits)
-                            | u32::from((lhs & mask) < rhsb) * FLAG_CF
-                            | u32::from(((lhs ^ rhsb ^ result) & 0x10) != 0) * FLAG_AF
-                            | u32::from((((lhs ^ rhsb) & (lhs ^ result)) & sign_bit(bits)) != 0)
-                                * FLAG_OF;
-                        assert_eq!(cpu.eflags & ARITHMETIC_FLAGS, expected);
+                        cpu.set_eflags(cpu.eflags() | FLAG_IF | FLAG_DF | FLAG_TF);
+                        // Check each borrow and signed overflow independently
+                        // with widened arithmetic, including MAX + CF.
+                        let borrow = i64::from(carry);
+                        let difference = i64::from(lhs & mask) - i64::from(rhs & mask) - borrow;
+                        let nibble = i64::from(lhs & 15) - i64::from(rhs & 15) - borrow;
+                        let signed = i64::from(sign_width(lhs, bits) as i32)
+                            - i64::from(sign_width(rhs, bits) as i32)
+                            - borrow;
+                        let bound = 1_i64 << (bits - 1);
+                        let result = difference as u32 & mask;
+                        assert_eq!(cpu.sub(lhs, rhs, bits, carry), result);
+                        let expected = expected_szp(result, bits)
+                            | u32::from(difference < 0) * FLAG_CF
+                            | u32::from(nibble < 0) * FLAG_AF
+                            | u32::from(!(-bound..bound).contains(&signed)) * FLAG_OF;
+                        assert_eq!(cpu.eflags() & ARITHMETIC_FLAGS, expected);
                         assert_eq!(
-                            cpu.eflags & (FLAG_IF | FLAG_DF | FLAG_TF),
+                            cpu.eflags() & (FLAG_IF | FLAG_DF | FLAG_TF),
                             FLAG_IF | FLAG_DF | FLAG_TF
                         );
                     }
@@ -3871,6 +4100,111 @@ mod tests {
         assert_eq!(cpu.reg(Reg::Edx), 0xbbbb_0003);
         assert!(!cpu.flag(FLAG_CF));
         assert!(!cpu.flag(FLAG_ZF));
+    }
+
+    #[test]
+    fn divides_cover_register_pairs_remainders_and_unsigned_high_bits() {
+        let mut mem = Memory::new();
+        mem.map(
+            CODE,
+            0x1000,
+            PagePerm::READ | PagePerm::WRITE | PagePerm::EXEC,
+        )
+        .unwrap();
+        let mut cpu = Cpu::new();
+        for (code, eax, edx, divisor, quotient, remainder) in [
+            // DIV CL uses AX, returning the quotient in AL and remainder in AH.
+            (
+                &[0xf6, 0xf1][..],
+                0xabcd_011b,
+                0x1234_5678,
+                29,
+                0xabcd_1609,
+                0x1234_5678,
+            ),
+            // IDIV CL leaves all of EDX and the high half of EAX intact.
+            (
+                &[0xf6, 0xf9][..],
+                0xabcd_fb2e,
+                0x9876_5432,
+                13,
+                0xabcd_f4a2,
+                0x9876_5432,
+            ),
+            (
+                &[0x66, 0xf7, 0xf1][..],
+                0x1234_0001,
+                0xabcd_0001,
+                2,
+                0x1234_8000,
+                0xabcd_0001,
+            ),
+            (
+                &[0x66, 0xf7, 0xf9][..],
+                0x1234_fff1,
+                0xabcd_ffff,
+                4,
+                0x1234_fffd,
+                0xabcd_fffd,
+            ),
+            (&[0xf7, 0xf1][..], 0, 1, 3, 0x5555_5555, 1),
+            (
+                &[0xf7, 0xf9][..],
+                (-29i32) as u32,
+                u32::MAX,
+                5,
+                (-5i32) as u32,
+                (-4i32) as u32,
+            ),
+            (&[0xf7, 0xf9][..], 29, 0, u32::MAX, (-29i32) as u32, 0),
+        ] {
+            mem.write_bytes(CODE, code).unwrap();
+            cpu.eip = CODE;
+            cpu.set_reg(Reg::Eax, eax);
+            cpu.set_reg(Reg::Edx, edx);
+            cpu.set_reg(Reg::Ecx, divisor);
+            cpu.step(&mut mem).unwrap();
+            assert_eq!(
+                (cpu.reg(Reg::Eax), cpu.reg(Reg::Edx)),
+                (quotient, remainder)
+            );
+            assert_eq!(cpu.eip, CODE + code.len() as u32);
+        }
+    }
+
+    #[test]
+    fn division_faults_do_not_commit_partial_results() {
+        let mut mem = Memory::new();
+        mem.map(
+            CODE,
+            0x1000,
+            PagePerm::READ | PagePerm::WRITE | PagePerm::EXEC,
+        )
+        .unwrap();
+        let mut cpu = Cpu::new();
+        mem.write_u16(CODE + 0x804, 0).unwrap();
+        for (code, eax, edx, divisor) in [
+            (&[0xf6, 0xf1][..], 0x100, 0, 1),
+            (&[0xf6, 0xf9][..], 0xff80, 0, 0xff),
+            (&[0x66, 0xf7, 0xf1][..], 0, 1, 1),
+            (&[0x66, 0xf7, 0xf9][..], 0, 0x8000, 0xffff),
+            // DIV word ptr [ecx + 4] must preserve the prefix address.
+            (&[0x66, 0xf7, 0x71, 0x04][..], 10, 0, CODE + 0x800),
+            (&[0xf7, 0xf1][..], 10, 0, 0),
+            (&[0xf7, 0xf1][..], 0, 3, 3),
+            (&[0xf7, 0xf9][..], 0, 0x8000_0000, u32::MAX),
+            (&[0xf7, 0xf9][..], 0x8000_0000, u32::MAX, u32::MAX),
+        ] {
+            mem.write_bytes(CODE, code).unwrap();
+            cpu.eip = CODE;
+            cpu.set_reg(Reg::Eax, eax);
+            cpu.set_reg(Reg::Edx, edx);
+            cpu.set_reg(Reg::Ecx, divisor);
+            let before = (cpu.regs, cpu.eflags(), cpu.eip);
+            let error = cpu.step(&mut mem).unwrap_err();
+            assert!(matches!(error, Error::Cpu(ref text) if text.contains("divide")));
+            assert_eq!((cpu.regs, cpu.eflags(), cpu.eip), before);
+        }
     }
 
     #[test]

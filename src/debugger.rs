@@ -69,7 +69,7 @@ fn print_regs(emu: &Emulator) {
         "insns={} eip={:08x} eflags={:08x} eax={:08x} ecx={:08x} edx={:08x} ebx={:08x}",
         emu.insns,
         emu.cpu.eip,
-        emu.cpu.eflags,
+        emu.cpu.eflags(),
         emu.cpu.reg(Reg::Eax),
         emu.cpu.reg(Reg::Ecx),
         emu.cpu.reg(Reg::Edx),
@@ -141,7 +141,7 @@ fn parse_value(emu: &Emulator, s: Option<&str>) -> Option<u32> {
     let s = s?;
     match s.to_ascii_lowercase().as_str() {
         "eip" => return Some(emu.cpu.eip),
-        "eflags" => return Some(emu.cpu.eflags),
+        "eflags" => return Some(emu.cpu.eflags()),
         "eax" => return Some(emu.cpu.reg(Reg::Eax)),
         "ecx" => return Some(emu.cpu.reg(Reg::Ecx)),
         "edx" => return Some(emu.cpu.reg(Reg::Edx)),

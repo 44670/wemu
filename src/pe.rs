@@ -1,3 +1,5 @@
+#[cfg(target_os = "none")]
+use crate::handheld::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 

@@ -1,4 +1,9 @@
+#[cfg(target_os = "none")]
+use crate::handheld::prelude::*;
 use std::sync::{Mutex, MutexGuard};
+
+#[cfg(target_os = "none")]
+use crate::handheld::memory::{map_identity_page, unmap_identity_page};
 
 use crate::{Error, Result};
 
@@ -10,7 +15,6 @@ const PAGE_MASK: u32 = !(PAGE_SIZE - 1);
 const PAGE_SHIFT: usize = 12;
 const PAGE_COUNT: usize = 1usize << (32 - PAGE_SHIFT);
 const PAGE_BITMAP_WORDS: usize = PAGE_COUNT / 64;
-#[cfg(debug_assertions)]
 const PAGE_OFFSET_MASK: usize = PAGE_SIZE as usize - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,8 +75,15 @@ pub struct WriteRegisters {
     pub edi: u32,
 }
 
+include!("scalar_memory.rs");
+
 impl Memory {
     pub fn new() -> Self {
+        #[cfg(target_os = "none")]
+        let identity_lock = IDENTITY_MEMORY_LOCK
+            .try_lock()
+            .expect("one guest address space");
+        #[cfg(not(target_os = "none"))]
         let identity_lock = IDENTITY_MEMORY_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -235,64 +246,11 @@ impl Memory {
         self.page_mapped(page_index(addr))
     }
 
-    #[inline(always)]
-    pub fn read_u8(&self, addr: u32) -> Result<u8> {
-        #[cfg(debug_assertions)]
-        self.ensure_page_mapped(addr, "read")?;
-        Ok(unsafe { std::ptr::read(addr as usize as *const u8) })
-    }
-
     // Diagnostics need real validity checks even in optimized builds. Keep the
     // hot scalar accessors above unchecked in release.
     pub fn checked_read_u8(&self, addr: u32) -> Result<u8> {
         self.ensure_page_mapped(addr, "read")?;
         Ok(unsafe { std::ptr::read(addr as usize as *const u8) })
-    }
-
-    #[inline(always)]
-    pub fn write_u8(&mut self, addr: u32, value: u8) -> Result<()> {
-        #[cfg(debug_assertions)]
-        {
-            self.trace_watched_write(addr, 1, value == 0, "write_u8", &[value]);
-            self.ensure_page_mapped(addr, "write")?;
-        }
-        unsafe {
-            std::ptr::write(addr as usize as *mut u8, value);
-        }
-        Ok(())
-    }
-
-    #[inline(always)]
-    pub fn read_u16(&self, addr: u32) -> Result<u16> {
-        // Scalar memory access intentionally checks only the starting page.
-        // The emulator tracks valid/invalid pages, not permission bits or
-        // cross-page sub-accesses; the host load then handles the raw bytes.
-        #[cfg(debug_assertions)]
-        self.ensure_page_mapped(addr, "read")?;
-        let value = unsafe { std::ptr::read_unaligned(addr as usize as *const u16) };
-        Ok(u16::from_le(value))
-    }
-
-    #[inline(always)]
-    pub fn write_u16(&mut self, addr: u32, value: u16) -> Result<()> {
-        #[cfg(debug_assertions)]
-        {
-            let bytes = value.to_le_bytes();
-            self.trace_watched_write(addr, bytes.len(), value == 0, "write_u16", &bytes);
-            self.ensure_page_mapped(addr, "write")?;
-        }
-        unsafe {
-            std::ptr::write_unaligned(addr as usize as *mut u16, value.to_le());
-        }
-        Ok(())
-    }
-
-    #[inline(always)]
-    pub fn read_u32(&self, addr: u32) -> Result<u32> {
-        #[cfg(debug_assertions)]
-        self.ensure_page_mapped(addr, "read")?;
-        let value = unsafe { std::ptr::read_unaligned(addr as usize as *const u32) };
-        Ok(u32::from_le(value))
     }
 
     // Byte-wise so a u32 spanning an unmapped page reports an error instead of
@@ -305,20 +263,6 @@ impl Memory {
             self.checked_read_u8(addr.wrapping_add(3))?,
         ];
         Ok(u32::from_le_bytes(bytes))
-    }
-
-    #[inline(always)]
-    pub fn write_u32(&mut self, addr: u32, value: u32) -> Result<()> {
-        #[cfg(debug_assertions)]
-        {
-            let bytes = value.to_le_bytes();
-            self.trace_watched_write(addr, bytes.len(), value == 0, "write_u32", &bytes);
-            self.ensure_page_mapped(addr, "write")?;
-        }
-        unsafe {
-            std::ptr::write_unaligned(addr as usize as *mut u32, value.to_le());
-        }
-        Ok(())
     }
 
     #[inline(always)]
@@ -350,6 +294,23 @@ impl Memory {
             }
             Ok(out)
         }
+    }
+
+    // Borrow a guest range without copying; debug builds validate each page.
+    // Callers must not hold the slice across memory-unmapping emulator work.
+    #[inline(always)]
+    pub fn read_slice(&self, addr: u32, len: usize) -> Result<&[u8]> {
+        #[cfg(debug_assertions)]
+        {
+            let mut checked = 0usize;
+            while checked < len {
+                let current = addr.wrapping_add(checked as u32);
+                self.ensure_page_mapped(current, "read")?;
+                let offset = page_offset(current);
+                checked += (PAGE_SIZE as usize - offset).min(len - checked);
+            }
+        }
+        Ok(unsafe { std::slice::from_raw_parts(addr as usize as *const u8, len) })
     }
 
     #[inline(always)]
@@ -391,6 +352,47 @@ impl Memory {
             }
             Ok(())
         }
+    }
+
+    // Validate a guest range against page registration. HLE entry points use
+    // this on guest-supplied buffers so a bad pointer becomes a Win32 error
+    // instead of a debug panic or a release wild host access.
+    pub fn check_range(&self, addr: u32, len: usize, access: &str) -> Result<()> {
+        let mut checked = 0usize;
+        while checked < len {
+            let current = addr.wrapping_add(checked as u32);
+            self.ensure_page_mapped(current, access)?;
+            let offset = page_offset(current);
+            checked += (PAGE_SIZE as usize - offset).min(len - checked);
+        }
+        Ok(())
+    }
+
+    pub fn read_bytes_checked(&self, addr: u32, len: usize) -> Result<Vec<u8>> {
+        self.check_range(addr, len, "read")?;
+        self.read_bytes(addr, len)
+    }
+
+    pub fn write_bytes_checked(&mut self, addr: u32, bytes: &[u8]) -> Result<()> {
+        self.check_range(addr, bytes.len(), "write")?;
+        self.write_bytes(addr, bytes)
+    }
+
+    pub fn write_u32_checked(&mut self, addr: u32, value: u32) -> Result<()> {
+        self.check_range(addr, 4, "write")?;
+        self.write_u32(addr, value)
+    }
+
+    pub fn write_cstr_checked(&mut self, addr: u32, s: &str, max_len: usize) -> Result<u32> {
+        let copy_len = s.len().min(max_len.saturating_sub(1));
+        self.check_range(addr, copy_len + 1, "write")?;
+        self.write_cstr(addr, s, max_len)
+    }
+
+    pub fn write_utf16z_checked(&mut self, addr: u32, s: &str, max_chars: usize) -> Result<u32> {
+        let units = s.encode_utf16().take(max_chars.saturating_sub(1)).count();
+        self.check_range(addr, (units + 1) * 2, "write")?;
+        self.write_utf16z(addr, s, max_chars)
     }
 
     #[inline(always)]
@@ -638,14 +640,14 @@ fn unmap_identity_page(_addr: u32) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+#[cfg(not(any(target_os = "linux", target_arch = "wasm32", target_os = "none")))]
 fn map_identity_page(addr: u32) -> Result<()> {
     Err(Error::Memory(format!(
         "identity guest memory mapping is not implemented for this host at {addr:08x}"
     )))
 }
 
-#[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+#[cfg(not(any(target_os = "linux", target_arch = "wasm32", target_os = "none")))]
 fn unmap_identity_page(_addr: u32) -> Result<()> {
     Ok(())
 }
@@ -722,7 +724,6 @@ fn page_index(addr: u32) -> usize {
     (addr as usize) >> PAGE_SHIFT
 }
 
-#[cfg(debug_assertions)]
 #[inline(always)]
 fn page_offset(addr: u32) -> usize {
     (addr as usize) & PAGE_OFFSET_MASK
@@ -850,5 +851,22 @@ mod tests {
         assert!(memory.checked_read_u8(BASE).is_err());
         #[cfg(debug_assertions)]
         assert!(memory.read_u8(BASE).is_err());
+    }
+
+    #[test]
+    fn check_range_rejects_unmapped_guest_pages() {
+        const BASE: u32 = 0x0320_0000;
+        let mut memory = Memory::new();
+        memory
+            .map(BASE, 0x1000, PagePerm::READ | PagePerm::WRITE)
+            .unwrap();
+
+        assert!(memory.check_range(BASE + 0xff0, 0x20, "write").is_err());
+        assert!(memory.check_range(0x6000_0000, 4, "read").is_err());
+        assert!(memory.write_bytes_checked(0x6000_0000, b"bad").is_err());
+        assert!(memory.write_cstr_checked(0x6000_0000, "s", 4).is_err());
+        assert!(memory.write_utf16z_checked(0x6000_0000, "s", 4).is_err());
+        memory.write_bytes_checked(BASE, b"ok").unwrap();
+        assert_eq!(memory.read_bytes_checked(BASE, 2).unwrap(), b"ok");
     }
 }

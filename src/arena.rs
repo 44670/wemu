@@ -1,3 +1,5 @@
+#[cfg(target_os = "none")]
+use crate::handheld::prelude::*;
 use crate::memory::{align_up, Memory, PagePerm, PAGE_SIZE};
 use crate::{Error, Result};
 

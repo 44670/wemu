@@ -13,6 +13,50 @@ const RUN_ASYNC_IO: i32 = 2;
 const RUN_STOP_BASE: i32 = 10;
 const RUN_WAIT_INDEFINITE_MS: u32 = u32::MAX;
 
+// Record the most recent Rust panic so the host can report it after a wasm
+// trap aborts the run call; also mirror it to the browser console.
+mod panic_report {
+    use std::cell::RefCell;
+
+    unsafe extern "C" {
+        fn wemu_console_log(ptr: *const u8, len: usize);
+    }
+
+    thread_local! {
+        static LAST_PANIC: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn install() {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            std::panic::set_hook(Box::new(|info| {
+                let location = info
+                    .location()
+                    .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+                    .unwrap_or_else(|| "unknown".to_string());
+                let payload = info.payload();
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic payload");
+                let text = format!("wemu panic at {location}: {message}");
+                LAST_PANIC.with(|slot| *slot.borrow_mut() = text.clone().into_bytes());
+                unsafe { wemu_console_log(text.as_ptr(), text.len()) };
+            }));
+        });
+    }
+
+    pub fn last_panic_ptr() -> u32 {
+        LAST_PANIC.with(|slot| slot.borrow().as_ptr() as usize as u32)
+    }
+
+    pub fn last_panic_len() -> u32 {
+        LAST_PANIC.with(|slot| slot.borrow().len() as u32)
+    }
+}
+
 struct WasmEmulator {
     emu: Emulator,
     last_error: Vec<u8>,
@@ -79,7 +123,18 @@ pub unsafe extern "C" fn wemu_free(ptr: u32, len: u32) {
 
 #[no_mangle]
 pub extern "C" fn wemu_new(width: u32, height: u32) -> u32 {
+    panic_report::install();
     Box::into_raw(Box::new(WasmEmulator::new(width, height))) as usize as u32
+}
+
+#[no_mangle]
+pub extern "C" fn wemu_last_panic_ptr() -> u32 {
+    panic_report::last_panic_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn wemu_last_panic_len() -> u32 {
+    panic_report::last_panic_len()
 }
 
 #[no_mangle]
@@ -635,7 +690,7 @@ pub unsafe extern "C" fn wemu_eip(handle: u32) -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn wemu_eflags(handle: u32) -> u32 {
     instance_mut(handle)
-        .map(|wasm| wasm.emu.cpu.eflags)
+        .map(|wasm| wasm.emu.cpu.eflags())
         .unwrap_or(0)
 }
 

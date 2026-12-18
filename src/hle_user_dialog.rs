@@ -630,8 +630,10 @@ fn hle_get_window_text_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
         .window(hwnd)
         .map(|window| window.text.clone())
         .unwrap_or_default();
-    if out != 0 && max != 0 {
-        emu.memory.write_utf16z(out, &text, max).hle();
+    if out != 0 && max != 0 && emu.memory.write_utf16z_checked(out, &text, max).is_err() {
+        emu.hle.last_error = ERROR_NOACCESS;
+        ret(emu, 0);
+        return HleResult::Retn(12);
     }
     ret(emu, text.encode_utf16().count().min(max.saturating_sub(1)) as u32);
     HleResult::Retn(12)
@@ -648,8 +650,10 @@ fn hle_get_window_text_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
         .window(hwnd)
         .map(|window| window.text.clone())
         .unwrap_or_default();
-    if out != 0 && max != 0 {
-        emu.memory.write_cstr(out, &text, max).hle();
+    if out != 0 && max != 0 && emu.memory.write_cstr_checked(out, &text, max).is_err() {
+        emu.hle.last_error = ERROR_NOACCESS;
+        ret(emu, 0);
+        return HleResult::Retn(12);
     }
     ret(emu, text.len().min(max.saturating_sub(1)) as u32);
     HleResult::Retn(12)

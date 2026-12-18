@@ -353,6 +353,8 @@ def render_rust(data: dict[str, Any]) -> str:
         lines.extend(
             [
                 "    AppDbEntry {",
+                '        #[cfg(target_os = "none")]',
+                f"        ansi_codepage: {rust_str(app['locale']['ansi_codepage'])},",
                 "        executables: &[",
             ]
         )

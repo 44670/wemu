@@ -33,6 +33,10 @@ const GDI_HANDLE_BASE: u32 = 0x4000_0000;
 // Emulator-owned COM/vtable/static pages live outside the guest data heap.
 const HLE_PRIVATE_BASE: u32 = 0x0e00_0000;
 const VIRTUAL_HIGH_BASE: u32 = 0x0f00_0000;
+// The 3DS maps device registers above the guest address range.
+#[cfg(target_os = "none")]
+const VIRTUAL_HIGH_SIZE: u32 = 0x0100_0000;
+#[cfg(not(target_os = "none"))]
 const VIRTUAL_HIGH_SIZE: u32 = 0x0120_0000;
 const HEAP_SIZE: u32 = VIRTUAL_BASE - HEAP_BASE;
 const VIRTUAL_SIZE: u32 = HLE_PRIVATE_BASE - VIRTUAL_BASE;
@@ -279,6 +283,8 @@ pub struct Hle {
     entries: Vec<HleEntry>,
     entries_by_name: HashMap<String, u32>,
     unresolved_hle_symbols: Vec<(String, String)>,
+    stubbed_hle_symbols: Vec<(String, String)>,
+    stub_call_bits: Vec<u64>,
     missing_hle_reported: bool,
     missing_hle_report: String,
     strict_hle_imports: bool,
@@ -363,6 +369,8 @@ pub struct Hle {
     key_pressed: [u8; 256],
     cursor_x: u32,
     cursor_y: u32,
+    cursor_handle: u32,
+    cursor_count: i32,
     next_window_handle: u32,
     presentation_generation: u64,
     guest_surfaces: HashMap<u32, GuestSurface>,
@@ -1100,6 +1108,8 @@ impl Hle {
             entries: Vec::new(),
             entries_by_name: HashMap::new(),
             unresolved_hle_symbols: Vec::new(),
+            stubbed_hle_symbols: Vec::new(),
+            stub_call_bits: Vec::new(),
             missing_hle_reported: false,
             missing_hle_report: String::new(),
             strict_hle_imports: cfg!(debug_assertions),
@@ -1180,6 +1190,8 @@ impl Hle {
             key_pressed: [0; 256],
             cursor_x: 0,
             cursor_y: 0,
+            cursor_handle: 1, // Same default arrow handle as LoadCursor.
+            cursor_count: 0,
             next_window_handle: 0x0002_0001,
             presentation_generation: 0,
             guest_surfaces: HashMap::new(),
@@ -1421,6 +1433,15 @@ impl Hle {
         self.hle_windows_dirty = true;
     }
 
+    // Focus drives the exported active_hwnd snapshot field, so changes must
+    // bump the presentation generation like other snapshot inputs.
+    pub(crate) fn set_focus_window(&mut self, hwnd: u32) {
+        if self.focus_window != hwnd {
+            self.focus_window = hwnd;
+            self.bump_presentation_generation();
+        }
+    }
+
     fn bump_presentation_generation(&mut self) {
         self.presentation_generation = self.presentation_generation.wrapping_add(1);
         if self.presentation_generation == 0 {
@@ -1635,6 +1656,11 @@ impl Hle {
             index += 1;
         }
         out
+    }
+
+    /// The cursor shape and the ShowCursor display count are independent.
+    pub fn cursor_visible(&self) -> bool {
+        self.cursor_handle != 0 && self.cursor_count >= 0
     }
 
     pub fn post_mouse_move(&mut self, x: u32, y: u32) {
@@ -2509,6 +2535,7 @@ impl Hle {
         }
         let callback = match import_callback_for(dll, name) {
             Some(callback) => callback,
+            None if hle_stub_lookup(name).is_some() => hle_dumb_stub,
             None => {
                 self.record_unresolved_hle_symbol(dll, name);
                 hle_default
@@ -2708,12 +2735,34 @@ impl Hle {
     }
 
     fn emit_missing_hle_report_once(&mut self, reason: &str) {
+        self.missing_hle_report = missing_hle_report_json(
+            reason,
+            &self.unresolved_hle_symbols,
+            &self.stubbed_hle_symbols,
+        );
         if self.missing_hle_reported {
             return;
         }
         self.missing_hle_reported = true;
-        self.missing_hle_report = missing_hle_report_json(reason, &self.unresolved_hle_symbols);
         eprintln!("{}", self.missing_hle_report);
+    }
+
+    // Record one call into a generated dumb stub and refresh the report when
+    // the symbol is newly tainted.
+    fn note_stub_call(&mut self, dll: &str, name: &str, index: usize) {
+        let bits_len = HLE_STUB_TABLE.len().div_ceil(64);
+        if self.stub_call_bits.len() < bits_len {
+            self.stub_call_bits.resize(bits_len, 0);
+        }
+        let word = index / 64;
+        let bit = 1u64 << (index % 64);
+        if self.stub_call_bits[word] & bit != 0 {
+            return;
+        }
+        self.stub_call_bits[word] |= bit;
+        self.stubbed_hle_symbols
+            .push((dll.to_string(), name.to_string()));
+        self.emit_missing_hle_report_once("called unimplemented HLE stub");
     }
 
     pub fn missing_hle_report(&self) -> &str {
@@ -4404,6 +4453,9 @@ fn callback_for_known(name: &str) -> Option<HleCallback> {
         "GetSystemMetrics" => hle_get_system_metrics,
         "SetScrollRange" => hle_set_scroll_range,
         "SetScrollPos" => hle_set_scroll_pos,
+        "GetCursor" => hle_get_cursor,
+        "SetCursor" => hle_set_cursor,
+        "ShowCursor" => hle_show_cursor,
         "GetCursorPos" => hle_get_cursor_pos,
         "SetCursorPos" => hle_set_cursor_pos,
         "GetCapture" => hle_get_capture,
@@ -4575,7 +4627,6 @@ fn callback_for_known(name: &str) -> Option<HleCallback> {
         | "LeaveCriticalSection"
         | "SetEvent"
         | "SetUnhandledExceptionFilter"
-        | "ShowCursor"
         | "UnhandledExceptionFilter" => hle_ret_ok_4,
         "DeleteObject" => hle_delete_object,
         "DestroyWindow" => hle_destroy_window,
@@ -4680,8 +4731,7 @@ fn callback_for_known(name: &str) -> Option<HleCallback> {
         "EnableMenuItem" => hle_enable_menu_item,
         "CheckMenuItem" => hle_check_menu_item,
         "DragAcceptFiles" => hle_ret_ok_8,
-        "DestroyAcceleratorTable" | "DestroyCursor" | "DragFinish" | "IsClipboardFormatAvailable"
-        | "SetCursor" => hle_ret_ok_4,
+        "DestroyAcceleratorTable" | "DestroyCursor" | "DragFinish" | "IsClipboardFormatAvailable" => hle_ret_ok_4,
         "CloseClipboard" => hle_close_clipboard,
         "GetCaretBlinkTime" => hle_get_caret_blink_time,
         "GetClipboardData" => hle_get_clipboard_data,
@@ -4801,6 +4851,9 @@ fn callback_for(name: &str) -> HleCallback {
     callback_for_known(name).unwrap_or(hle_default)
 }
 
+// Win32 ERROR_NOACCESS: a guest buffer pointer failed page validation.
+const ERROR_NOACCESS: u32 = 998;
+
 fn arg(emu: &Emulator, index: u32) -> u32 {
     emu.memory
         .read_u32(emu.cpu.reg(Reg::Esp).wrapping_add(4 + index * 4))
@@ -4882,11 +4935,52 @@ fn hle_default(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
     panic!("{reason}");
 }
 
-fn missing_hle_report_json(reason: &str, unresolved: &[(String, String)]) -> String {
+// Binary-search the generated stub table; cold path only, reached for
+// imports that have no real HLE implementation.
+fn hle_stub_lookup(name: &str) -> Option<(usize, u32, u32)> {
+    HLE_STUB_TABLE
+        .binary_search_by(|(probe, _, _)| probe.cmp(&name))
+        .ok()
+        .map(|index| {
+            let (_, retn, value) = HLE_STUB_TABLE[index];
+            (index, retn as u32, value)
+        })
+}
+
+// Generic fallback for header-known but unimplemented APIs: return the
+// table's honest failure value (zero for most Win32 APIs, E_NOTIMPL for
+// HRESULT, WAIT_FAILED for waits, ERROR_FILE_NOT_FOUND for registry) with
+// the correct RETN cleanup, and taint the symbol for the missing-HLE report.
+fn hle_dumb_stub(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
+    let Some((index, retn_bytes, value)) = hle_stub_lookup(entry.name) else {
+        return hle_default(emu, entry);
+    };
+    emu.hle.note_stub_call(entry.dll, entry.name, index);
+    emu.hle.last_error = 120; // ERROR_CALL_NOT_IMPLEMENTED
+    ret(emu, value);
+    HleResult::Retn(retn_bytes)
+}
+
+fn missing_hle_report_json(
+    reason: &str,
+    unresolved: &[(String, String)],
+    unimpl: &[(String, String)],
+) -> String {
     let mut out = String::from("{\"reason\":\"");
     push_json_string_content(&mut out, reason);
     out.push_str("\",\"unresolved\":[");
     for (index, (dll, name)) in unresolved.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        out.push('"');
+        push_json_string_content(&mut out, dll);
+        out.push('!');
+        push_json_string_content(&mut out, name);
+        out.push('"');
+    }
+    out.push_str("],\"unimpl\":[");
+    for (index, (dll, name)) in unimpl.iter().enumerate() {
         if index != 0 {
             out.push(',');
         }
@@ -5046,11 +5140,13 @@ fn hle_ok_this(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 #[cfg(test)]
 mod hle_base_tests {
     use super::{
-        mouse_lparam, presentation_generation, presentation_snapshot, FileBackend, FileReadResult,
-        FileWriteResult, Handle, Hle, HleControlKind, HleDelayTarget, HleEntry, HleMenu,
-        HleMenuItem, HlePopupMenu, HlePopupMenuItem, HleResult, HleWindow, VirtualOpen,
-        WindowRect, DIALOG_BORDER, DIALOG_TITLE_HEIGHT, MENU_BAR_HEIGHT, WS_CAPTION,
+        hle_default, hle_dumb_stub, hle_stub_lookup, mouse_lparam, presentation_generation,
+        presentation_snapshot, FileBackend, FileReadResult, FileWriteResult, Handle, Hle,
+        HleControlKind, HleDelayTarget, HleEntry, HleMenu, HleMenuItem, HlePopupMenu,
+        HlePopupMenuItem, HleResult, HleWindow, VirtualOpen, WindowRect, DIALOG_BORDER,
+        DIALOG_TITLE_HEIGHT, MENU_BAR_HEIGHT, WS_CAPTION,
     };
+    use crate::cpu::Reg;
     use crate::Emulator;
     use crate::memory::{Memory, PagePerm};
     use std::fs;
@@ -5097,6 +5193,87 @@ mod hle_base_tests {
         assert!(hle
             .reserve_module_image(&mut memory, 0x0f00_0000, 0x0001_0000)
             .is_err());
+    }
+
+    #[test]
+    fn dumb_stub_returns_zero_with_table_cleanup_and_taints_report() {
+        let mut emu = Emulator::new();
+        let (index, retn_bytes, value) = hle_stub_lookup("AVIBuildFilterA").expect("stub table entry");
+        assert!(retn_bytes > 0);
+        assert_eq!(value, 0x8000_4001); // HRESULT stub reports E_NOTIMPL
+        let entry = HleEntry {
+            addr: 0,
+            dll: "avifil32.dll",
+            name: "AVIBuildFilterA",
+            callback: hle_dumb_stub,
+        };
+        let result = hle_dumb_stub(&mut emu, &entry);
+        assert!(matches!(result, HleResult::Retn(bytes) if bytes == retn_bytes));
+        assert_eq!(emu.cpu.reg(Reg::Eax), value);
+        assert_eq!(emu.hle.last_error, 120);
+        assert!(emu
+            .hle
+            .missing_hle_report()
+            .contains("\"unimpl\":[\"avifil32.dll!AVIBuildFilterA\"]"));
+
+        // A repeated call must not taint the report twice.
+        let report_len = emu.hle.missing_hle_report().len();
+        let result = hle_dumb_stub(&mut emu, &entry);
+        assert!(matches!(result, HleResult::Retn(bytes) if bytes == retn_bytes));
+        assert_eq!(emu.hle.missing_hle_report().len(), report_len);
+        assert_eq!(emu.hle.stub_call_bits[index / 64] & (1 << (index % 64)), 1 << (index % 64));
+    }
+
+    #[test]
+    fn dumb_stub_return_values_match_api_semantics() {
+        // Plain Win32 APIs fail with zero.
+        let (_, _, value) = hle_stub_lookup("GetKerningPairsA").expect("GDI stub");
+        assert_eq!(value, 0);
+        // Wait functions must not report WAIT_OBJECT_0.
+        let (_, _, value) = hle_stub_lookup("WaitForMultipleObjects").expect("wait stub");
+        assert_eq!(value, 0xffff_ffff);
+        // Registry LSTATUS APIs must not report ERROR_SUCCESS.
+        let (_, _, value) = hle_stub_lookup("RegOpenKeyTransactedW").expect("registry stub");
+        assert_eq!(value, 2);
+    }
+
+    #[test]
+    fn resolve_import_routes_table_names_to_stub_and_keeps_fail_loud_default() {
+        let mut hle = Hle::new();
+        assert!(hle_stub_lookup("ReadFile").is_none());
+
+        hle.resolve_import("avifil32.dll", "AVIBuildFilterA");
+        assert!(hle
+            .entries
+            .iter()
+            .any(|entry| entry.name == "AVIBuildFilterA" && entry.callback == hle_dumb_stub));
+        assert!(hle.unresolved_hle_symbols.is_empty());
+
+        hle.resolve_import("kernel32.dll", "WemuNoSuchFunctionXYZ");
+        assert!(hle
+            .entries
+            .iter()
+            .any(|entry| entry.name == "WemuNoSuchFunctionXYZ" && entry.callback == hle_default));
+        assert_eq!(
+            hle.unresolved_hle_symbols,
+            vec![(
+                "kernel32.dll".to_string(),
+                "WemuNoSuchFunctionXYZ".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "missing HLE kernel32.dll!WemuNoSuchFunctionXYZ")]
+    fn unknown_out_of_table_symbol_still_panics() {
+        let mut emu = Emulator::new();
+        let entry = HleEntry {
+            addr: 0,
+            dll: "kernel32.dll",
+            name: "WemuNoSuchFunctionXYZ",
+            callback: hle_default,
+        };
+        let _ = hle_default(&mut emu, &entry);
     }
 
     #[test]
@@ -5924,6 +6101,35 @@ mod hle_base_tests {
         assert_eq!(hle.finish_async_callback(), 0x2222_2222);
         assert_eq!(hle.finish_async_callback(), 0x1111_1111);
         assert_eq!(hle.finish_async_callback(), 0);
+    }
+
+    #[test]
+    fn cursor_visibility_combines_the_handle_and_nested_show_calls() {
+        let mut emu = Emulator::new();
+        let sp = 0x1100_0000;
+        emu.memory.map(sp, 4096, PagePerm::READ | PagePerm::WRITE).unwrap();
+        emu.cpu.set_reg(Reg::Esp, sp);
+        let call = |emu: &mut Emulator, name: &'static str, value: u32| {
+            let callback = super::callback_for(name);
+            let entry = HleEntry { addr: 0, dll: "user32.dll", name, callback };
+            emu.memory.write_u32(sp + 4, value).unwrap();
+            let cleanup = if name == "GetCursor" { 0 } else { 4 };
+            assert_eq!(callback(emu, &entry), HleResult::Retn(cleanup));
+            emu.cpu.reg(Reg::Eax)
+        };
+        assert!(emu.hle.cursor_visible());
+        let arrow = call(&mut emu, "GetCursor", 0);
+        assert_ne!(arrow, 0);
+        assert_eq!(call(&mut emu, "ShowCursor", 0) as i32, -1);
+        assert_eq!(call(&mut emu, "ShowCursor", 0) as i32, -2);
+        assert_eq!(call(&mut emu, "ShowCursor", 1) as i32, -1);
+        assert!(!emu.hle.cursor_visible());
+        assert_eq!(call(&mut emu, "SetCursor", 0), arrow);
+        assert_eq!(call(&mut emu, "ShowCursor", 1), 0);
+        assert!(!emu.hle.cursor_visible());
+        assert_eq!(call(&mut emu, "GetCursor", 0), 0);
+        assert_eq!(call(&mut emu, "SetCursor", arrow), 0);
+        assert!(emu.hle.cursor_visible());
     }
 
     #[test]

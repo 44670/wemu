@@ -81,8 +81,11 @@ KNOWN_HELPER_RETN = {
 EXPECTED_RETN_OVERRIDES = {
     # MinGW exposes these as cdecl compiler intrinsics in winbase.h, but old
     # PE imports call the KERNEL32 exports as stdcall entry points.
+    "InterlockedCompareExchange": 12,
+    "InterlockedCompareExchange64": 20,
     "InterlockedDecrement": 4,
     "InterlockedExchange": 8,
+    "InterlockedExchangeAdd": 8,
     "InterlockedIncrement": 4,
 }
 
@@ -138,23 +141,32 @@ def split_args(arg_text: str) -> tuple[str, ...]:
     return tuple(arg for arg in args if arg and arg != "void")
 
 
+WIDE_ARG_TOKENS = {
+    "__int64",
+    "LONGLONG",
+    "ULONGLONG",
+    "DWORDLONG",
+    "QWORD",
+    "double",
+    "DWORD64",
+    "ULONGLONG64",
+    "LONG64",
+    "ULONG64",
+    "INT64",
+    "UINT64",
+}
+
+
 def arg_stack_bytes(arg: str) -> int:
     arg = " ".join(arg.replace("__MINGW_ATTRIB_NONNULL", " ").split())
     if arg == "...":
         return 0
     if "*" in arg or "(WINAPI *" in arg or "(CALLBACK *" in arg:
         return 4
-    wide = (
-        "__int64",
-        "LONGLONG",
-        "ULONGLONG",
-        "DWORDLONG",
-        "QWORD",
-        "double",
-    )
-    if any(token in arg for token in wide):
-        return 8
     tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", arg)
+    # Token match, not substring: PLONGLONG/PULONGLONG are 4-byte pointers.
+    if any(token in WIDE_ARG_TOKENS for token in tokens):
+        return 8
     for token in reversed(tokens):
         if token in BY_VALUE_ARG_BYTES:
             return BY_VALUE_ARG_BYTES[token]

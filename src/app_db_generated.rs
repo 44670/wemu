@@ -2,6 +2,8 @@
 
 pub(crate) static APP_DB: &[AppDbEntry] = &[
     AppDbEntry {
+        #[cfg(target_os = "none")]
+        ansi_codepage: "big5",
         executables: &[
             AppDbExecutable {
                 filename: "rich4.exe",

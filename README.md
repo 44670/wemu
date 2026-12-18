@@ -150,6 +150,72 @@ cargo run --release -- \
   --zip /path/to/game.zip
 ```
 
+## 3DOS player
+
+On Nintendo 3DS, wemu serves as a compatibility subsystem for 3DOS, a library OS for game consoles. The 3DS runs `wemu.3dox` as the sole active application. The player runs the guest x86 program, provides Win32 APIs and uses the 3DOS SDK for low-level hardware access. Game files and generated ARM modules stay separate from the player.
+
+With a sibling 3dos checkout, devkitARM, nightly Rust and `rust-src` installed, build the standalone ARM11 application with `make -C 3ds`. Use a matching 3DOX v3 toolchain and FIRM. Install `3ds/build/wemu.3dox` as `/3dos/subsystems/wemu.3dox` on the console SD card. The build packs the [24 px icon](3ds/wemu.icon) into the fixed 64 KiB file header. The freestanding player links the GPLv3 3DS SDK. Keep its source and license materials with any binary distribution.
+
+Select an EXE in the 3DOS browser to pass its absolute SD path as `argv[1]`. Spaces are preserved. Opening `wemu.3dox` directly shows a prompt to select an EXE. The browser has a built-in EXE association. Place a trusted `wemu.3dox` beside an EXE to override the default player for that directory. The guest uses the selected executable's folder and sibling media identified by App DB. Give each game its own directory.
+
+For Rich4 use the following layout.
+
+```text
+/3dos/games/windows/rich4/Game/rich4.exe
+/3dos/games/windows/rich4/Game/rich4.wemu.aot    (optional ARM code)
+/3dos/games/windows/rich4/Media/
+```
+
+The executable directory becomes drive C. App DB locates the sibling media directory for drive D and selects Big5 text for Rich4. A 640 × 480 surface fits the wide top display with side borders. Press Y to toggle a magnified view that follows the pointer. The top screen shows a standard arrow while the guest cursor is visible. Games that hide it with `ShowCursor(FALSE)` or `SetCursor(NULL)` can draw their own. Sound output is unavailable.
+
+| Control | Action |
+| --- | --- |
+| Slide on the lower pad or move the Circle Pad | Move the mouse |
+| Tap, or tap then hold and slide | Click or drag |
+| A or L, B or R | Left or right mouse button |
+| D-pad, X, START, SELECT | Arrow keys, Space, Enter, Escape |
+| START + SELECT | Exit to the launching menu or stop in the USB monitor |
+
+After a launch from the menu, exiting restores the cursor on the selected EXE or player. If no EXE was selected or the game fails, press B or tap the lower screen to return.
+
+With no usable ARM AOT file, the player explains how to build one. Press A or tap to continue with the slower interpreter, or B to go back. Put a matching `GAME.wemu.aot` beside `GAME.EXE` to enable native acceleration on the next launch.
+
+The 3DOS debug console accepts `state`, `move X Y`, `click X Y`, `right X Y`, `key VK`, `zoom` and `quit`. Coordinates use guest client pixels. `state` includes SD activity, clock and cache status, presentation counts and compiled instruction counts when active.
+
+For a USB launch with DSpico, press START in the 3DOS browser and select **USB Debug**. Alternatively, launch a locally built `3dos-usb.firm` from Luma. Wait for `USB READY` and run the following command from the wemu checkout.
+
+```sh
+python3 ../3dos/tools/d3ox.py console 3ds/build/wemu.3dox
+```
+
+At the selection prompt, enter `run /3dos/games/windows/rich4/Game/rich4.exe` or another absolute EXE path. The command takes the rest of the line as a single path, including spaces, up to 60 UTF-8 bytes. Enter `continue` to accept interpreter mode or `quit` to leave the prompt. Check the startup log for `AOT loaded` or `AOT fallback`. Use `state` to check that the retired AOT instruction count increases during play. On a direct USB launch, START + SELECT or `quit` returns from the player. The current 3DOS monitor shows the USB loader screen and retains the last frame for inspection. Use `:status` to check for normal stop `05` and `:restart` to launch the same image. Use `:quit` to detach the host while the player keeps running.
+
+If SD reads fail after a rejected console command, update the 3DOS USB payload and launch it again through Luma. Warm reloads retain the current monitor.
+
+## Optional offline compilation
+
+On Linux, build the profiler and the player separately. Use a private working copy of the game. These commands need Python with [the compiler dependencies](tools/aot/requirements.txt) installed.
+
+```bash
+mkdir -p tmp
+work=$(mktemp -d "$PWD/tmp/aot.XXXXXXXX")
+game=/path/to/game
+cargo build --release --features aot-profile --target-dir target/profile
+target/profile/release/wemu --mount "C:=$game" --cmdline 'C:\GAME.EXE' \
+  --max-insns 20000000 --profile "$work/game.trace"
+python3 tools/aot_analyze.py "$game/GAME.EXE" --profile "$work/game.trace"
+python3 tools/aot_compile.py "$game/GAME.EXE" --profile "$work/game.trace" \
+  --target native --out-dir "$work/linux"
+cargo build --release --features aot --target-dir target/player
+target/player/release/wemu --mount "C:=$game" --cmdline 'C:\GAME.EXE' \
+  --max-insns 20000000 --aot-dir "$work/linux"
+```
+
+Use `--target 3ds` in a separate output directory for the handheld. Copy only the ARM `GAME.wemu.aot` next to `GAME.EXE`. Uncovered code continues in the interpreter. The development checkout includes a detailed workflow in `AOT_GUIDE.md`.
+
+Add `--llvm-cfg` to give LLVM explicit branches between hot blocks. All targets reuse the interpreter's Rust instruction and flag logic. The option needs `rustup component add llvm-tools` for Linux and Wasm, or `rustup component add --toolchain nightly llvm-tools` for 3DOS. Compilation runs entirely on the development host. The Wasm target currently supports standalone module tests.
+
+**Load only trusted code.** Linux loads native libraries from the supplied host directory. The 3DS player automatically checks for a module beside the EXE unless built with `make -C 3ds CARGO_FLAGS=--no-default-features`. Hashes check compatibility and integrity. They cannot establish who built a module.
 
 ## Web Frontend
 
