@@ -148,6 +148,11 @@ when the task touches their subject:
 
 ## Verification By Change
 
+For 3DS changes, test on real hardware over DSpico USB by default. Use
+simulation alone only for a specific reason such as unavailable hardware,
+fault injection or a risk to user data. Report the reason and distinguish
+hardware results from simulation.
+
 Select the smallest checks that cover the change. See [Development](DEVELOPMENT.md)
 for commands and [AOT](AOT_GUIDE.md) for cross-target comparisons.
 

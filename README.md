@@ -154,7 +154,7 @@ For Rich4 use the following layout.
 /3dos/games/windows/rich4/Media/
 ```
 
-The executable directory becomes drive C. App DB locates the sibling media directory for drive D and selects Big5 text for Rich4. A 640 × 480 surface fits the wide top display with side borders. Press Y to toggle a magnified view that follows the pointer. The player draws an arrow while the guest cursor is visible. When the game moves the cursor, subsequent relative movement starts from that position. Games that hide it with `ShowCursor(FALSE)` or `SetCursor(NULL)` can draw their own. Sound output is unavailable.
+The executable directory becomes drive C. App DB locates the sibling media directory for drive D and selects Big5 text for Rich4. A 640 × 480 surface fits the wide top display with side borders. Press Y to toggle a magnified view that follows the pointer. The player uses the SDK stick calibration and applies its own mouse dead zone. Adjust the center and travel in the 3DOS browser under **START → Calibrate sticks**. The player draws an arrow while the guest cursor is visible. When the game moves the cursor, subsequent relative movement starts from that position. Games that hide it with `ShowCursor(FALSE)` or `SetCursor(NULL)` can draw their own. Sound output is unavailable.
 
 Press **START** to pause. Select **Touchpad** for relative mouse movement, **Keyboard** to type, or **Game on lower screen** to click and drag directly on the picture. Choose **Exit game** twice to leave. The keyboard's Shift, Ctrl and Alt keys apply to the next touch key. **Fn** opens the function and navigation keys.
 

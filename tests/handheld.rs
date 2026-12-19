@@ -146,8 +146,8 @@ fn right_strip_keeps_its_button_and_circle_pad_clamps_after_resize() {
     h.events.clear();
     h.pad(
         Gamepad {
-            lx: -159 * 16,
-            ly: 158 * 16,
+            lx: -4096,
+            ly: 4096,
             ..Default::default()
         },
         None,
@@ -156,8 +156,8 @@ fn right_strip_keeps_its_button_and_circle_pad_clamps_after_resize() {
     for _ in 0..10 {
         h.pad(
             Gamepad {
-                lx: 1500 * 16,
-                ly: 1500 * 16,
+                lx: i16::MAX,
+                ly: i16::MAX,
                 ..Default::default()
             },
             None,
@@ -168,6 +168,27 @@ fn right_strip_keeps_its_button_and_circle_pad_clamps_after_resize() {
     assert_eq!(h.mouse.position(), (319, 239));
     h.press(START | BACK);
     assert_eq!(h.events.last(), Some(&Event::Quit));
+}
+
+#[test]
+fn mouse_uses_full_signed_travel_after_calibration() {
+    let distance = |x: i16| {
+        let mut h = Rig::new(0);
+        for _ in 0..6 {
+            h.pad(
+                Gamepad {
+                    lx: x,
+                    ..Default::default()
+                },
+                None,
+            );
+        }
+        h.mouse.position().0 as i32 - 320
+    };
+    assert_eq!(distance(1), 0);
+    assert!(distance(25_000) > distance(20_000));
+    assert!(distance(i16::MAX) > distance(25_000));
+    assert!((distance(i16::MAX) + distance(i16::MIN)).abs() <= 1);
 }
 
 #[test]

@@ -343,7 +343,13 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const c_char) -> i32 {
         .or_else(|| prompt_for_exe(from_menu, &mut input));
     if let Some(exe) = exe {
         display::message(c"Loading Windows EXE...", false);
-        match fs::with_mount(|| Ok(launch(exe, &mut input))) {
+        match fs::with_mount(|| {
+            // A direct USB launch stays SD-free until a game is selected.
+            if !from_menu {
+                three_dos::load_stick_calibration();
+            }
+            Ok(launch(exe, &mut input))
+        }) {
             Ok(Ok(())) => eprintln!("wemu finished"),
             error => {
                 eprintln!("Launch failed {error:?}");

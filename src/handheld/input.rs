@@ -160,8 +160,15 @@ impl Mouse {
         self.buttons = now;
     }
 
-    fn axis(value: i32, elapsed: u32) -> i32 {
-        let level = (value.abs() - 160).clamp(0, 1100);
+    fn axis(axis: i16, elapsed: u32) -> i32 {
+        // Ignore small drift in the player. Use the entire calibrated throw.
+        const DEAD_ZONE: i32 = 4096;
+        let value = i32::from(axis);
+        let magnitude = value.abs().min(32767);
+        if magnitude <= DEAD_ZONE {
+            return 0;
+        }
+        let level = (magnitude - DEAD_ZONE) * 1100 / (32767 - DEAD_ZONE);
         // Q10 pixels. A shallow deflection gives fine control, full tilt
         // crosses a 640-pixel desktop in about three quarters of a second.
         let speed = (level * (level + 180)) >> 10;
@@ -324,11 +331,9 @@ impl Mouse {
             self.zoom = !self.zoom;
         }
         let before = self.position();
-        // Preserve the Circle Pad acceleration curve. The C-stick is for precision.
-        self.x += Self::axis(i32::from(sample.lx) / 16, elapsed)
-            + Self::axis(i32::from(sample.rx) / 16, elapsed) / 4;
-        self.y -= Self::axis(i32::from(sample.ly) / 16, elapsed)
-            + Self::axis(i32::from(sample.ry) / 16, elapsed) / 4;
+        // The C-stick is for precision. Guest coordinates increase downward.
+        self.x += Self::axis(sample.lx, elapsed) + Self::axis(sample.rx, elapsed) / 4;
+        self.y -= Self::axis(sample.ly, elapsed) + Self::axis(sample.ry, elapsed) / 4;
         self.clamp();
         let mut buttons = u8::from(sample.held & LB != 0) | (u8::from(sample.held & RB != 0) << 1);
         let mut click = false;
