@@ -176,7 +176,7 @@ With no usable ARM AOT file, the player explains how to build one. Press A or ta
 
 The 3DOS debug console accepts `state`, `move X Y`, `click X Y`, `right X Y`, `key VK`, `zoom` and `quit`. Coordinates use guest client pixels. `state` includes SD activity, clock and cache status, presentation counts and compiled instruction counts when active.
 
-For a USB launch with DSpico, press START in the 3DOS browser and select **USB Debug**. Alternatively, launch a locally built `3dos-usb.firm` from Luma. Wait for `USB READY` and run the following command from the wemu checkout.
+For a USB launch with DSpico, press START in the 3DOS browser and select **USB Debug**. Wait for `USB READY` and run the following command from the wemu checkout.
 
 ```sh
 python3 ../3dos/3ds/tools/d3ox.py console 3ds/build/wemu.3dox
@@ -184,7 +184,7 @@ python3 ../3dos/3ds/tools/d3ox.py console 3ds/build/wemu.3dox
 
 At the selection prompt, enter `run /3dos/games/windows/rich4/Game/rich4.exe` or another absolute EXE path. The command takes the rest of the line as a single path, including spaces, up to 60 UTF-8 bytes. Enter `continue` to accept interpreter mode or `quit` to leave the prompt. Check the startup log for `AOT loaded` or `AOT fallback`. Use `state` to check that the retired AOT instruction count increases during play. On a direct USB launch, START + SELECT or `quit` returns from the player. The current 3DOS monitor shows the USB loader screen and retains the last frame for inspection. Use `:status` to check for normal stop `05` and `:restart` to launch the same image. Use `:quit` to detach the host while the player keeps running.
 
-If SD reads fail after a rejected console command, update the 3DOS USB payload and launch it again through Luma. Warm reloads retain the current monitor.
+If SD reads fail after a rejected console command, update `/luma/payloads/3dos.firm` and launch it again through Luma. Warm reloads retain the current monitor.
 
 ## Optional offline compilation
 

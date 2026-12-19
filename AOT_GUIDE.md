@@ -145,7 +145,7 @@ python3 tests/aot_regression.py --profiler "$record" --runner "$player" --diagno
 Use sibling `../3dos` and its `3ds/tools/d3sim.py` simulator. Install `dosfstools` and `mtools`. The following commands use disposable raw images. Adjust the image size to fit your files.
 
 ```bash
-make -C ../3dos build/3dos-usb.firm
+make -C ../3dos build/3dos.firm
 make -C 3ds replay JOURNAL=../private/turn.txt LIMIT=700000000
 make -C 3ds
 python3 tools/aot_compile.py "$exe" --profile "$work/turn.trace" --target 3ds \
