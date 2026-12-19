@@ -408,6 +408,10 @@ fn hle_get_cursor_pos(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 fn hle_set_cursor_pos(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     emu.hle.cursor_x = arg(emu, 0);
     emu.hle.cursor_y = arg(emu, 1);
+    #[cfg(any(target_os = "none", test))]
+    {
+        emu.hle.pending_cursor_warp = true;
+    }
     ret(emu, 1);
     HleResult::Retn(8)
 }

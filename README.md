@@ -166,15 +166,21 @@ For Rich4 use the following layout.
 /3dos/games/windows/rich4/Media/
 ```
 
-The executable directory becomes drive C. App DB locates the sibling media directory for drive D and selects Big5 text for Rich4. A 640 × 480 surface fits the wide top display with side borders. Press Y to toggle a magnified view that follows the pointer. The top screen shows a standard arrow while the guest cursor is visible. Games that hide it with `ShowCursor(FALSE)` or `SetCursor(NULL)` can draw their own. Sound output is unavailable.
+The executable directory becomes drive C. App DB locates the sibling media directory for drive D and selects Big5 text for Rich4. A 640 × 480 surface fits the wide top display with side borders. Press Y to toggle a magnified view that follows the pointer. The player draws an arrow while the guest cursor is visible. When the game moves the cursor, subsequent relative movement starts from that position. Games that hide it with `ShowCursor(FALSE)` or `SetCursor(NULL)` can draw their own. Sound output is unavailable.
+
+Press **START** to pause. Select **Touchpad** for relative mouse movement, **Keyboard** to type, or **Game on lower screen** to click and drag directly on the picture. Choose **Exit game** twice to leave. The keyboard's Shift, Ctrl and Alt keys apply to the next touch key. **Fn** opens the function and navigation keys.
 
 | Control | Action |
 | --- | --- |
-| Slide on the lower pad or move the Circle Pad | Move the mouse |
+| Slide on the touchpad or move the Circle Pad | Move the pointer |
+| C-stick on New 3DS | Fine pointer movement |
 | Tap, or tap then hold and slide | Click or drag |
-| A or L, B or R | Left or right mouse button |
-| D-pad, X, START, SELECT | Arrow keys, Space, Enter, Escape |
-| START + SELECT | Exit to the launching menu or stop in the USB monitor |
+| L / R | Left / right mouse button |
+| A / B / X | Enter / Escape / Space |
+| D-pad / Y | Arrow keys / toggle zoom |
+| SELECT | Toggle the keyboard and restore the previous view |
+| START | Pause or resume |
+| START + SELECT | Exit immediately to the launching menu or USB monitor |
 
 After a launch from the menu, exiting restores the cursor on the selected EXE or player. If no EXE was selected or the game fails, press B or tap the lower screen to return.
 
@@ -185,7 +191,7 @@ The 3DOS debug console accepts `state`, `move X Y`, `click X Y`, `right X Y`, `k
 For a USB launch with DSpico, press START in the 3DOS browser and select **USB Debug**. Alternatively, launch a locally built `3dos-usb.firm` from Luma. Wait for `USB READY` and run the following command from the wemu checkout.
 
 ```sh
-python3 ../3dos/tools/d3ox.py console 3ds/build/wemu.3dox
+python3 ../3dos/3ds/tools/d3ox.py console 3ds/build/wemu.3dox
 ```
 
 At the selection prompt, enter `run /3dos/games/windows/rich4/Game/rich4.exe` or another absolute EXE path. The command takes the rest of the line as a single path, including spaces, up to 60 UTF-8 bytes. Enter `continue` to accept interpreter mode or `quit` to leave the prompt. Check the startup log for `AOT loaded` or `AOT fallback`. Use `state` to check that the retired AOT instruction count increases during play. On a direct USB launch, START + SELECT or `quit` returns from the player. The current 3DOS monitor shows the USB loader screen and retains the last frame for inspection. Use `:status` to check for normal stop `05` and `:restart` to launch the same image. Use `:quit` to detach the host while the player keeps running.

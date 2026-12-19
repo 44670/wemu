@@ -2,7 +2,7 @@
 //! A standalone 3DOX frontend. App DB and VFS own drive selection.
 use super::{
     display::{self, Lcd},
-    input::Mouse,
+    input::{Controls, Mouse},
     memory,
     path::PathBuf,
 };
@@ -16,16 +16,19 @@ use alloc::{
     vec::Vec,
 };
 use core::ffi::{c_char, CStr};
-use three_dos::{debug_readline, fs, process_events_and_scan_input, time_us, TOUCH};
+use three_dos::{
+    button::{A, B, BACK, START},
+    debug_readline, fs, time_us,
+};
 
 extern "C" {
-    fn d3_status() -> u32;
+    fn d3_3ds_status() -> u32;
     fn d3_debug_active() -> bool;
     fn d3_return_to_menu(argc: i32, argv: *const *const c_char) -> i32;
 }
 
 fn hardware_status() {
-    let flags = unsafe { d3_status() };
+    let flags = unsafe { d3_3ds_status() };
     eprintln!(
         "CPU {} MHz L2={} status={flags:02x}",
         if flags & 8 != 0 { 804 } else { 268 },
@@ -43,7 +46,7 @@ fn is_exe(path: &str) -> bool {
 
 // A direct launch never searches the card. A USB developer can still
 // supply one specific absolute path after the prompt appears.
-fn prompt_for_exe(from_menu: bool) -> Option<String> {
+fn prompt_for_exe(from_menu: bool, input: &mut Controls) -> Option<String> {
     let usb = !from_menu && unsafe { d3_debug_active() };
     eprintln!("Select an EXE in the 3DOS menu.");
     if usb {
@@ -52,8 +55,8 @@ fn prompt_for_exe(from_menu: bool) -> Option<String> {
     let mut line = [0; 65];
     loop {
         display::select_exe(from_menu, usb);
-        let input = process_events_and_scan_input();
-        if input.pressed & (2 | TOUCH) != 0 || input.held & 12 == 12 {
+        input.scan();
+        if input.pressed & B != 0 || input.tapped || input.held & (START | BACK) == START | BACK {
             return None;
         }
         match debug_readline(&mut line) {
@@ -69,19 +72,19 @@ fn prompt_for_exe(from_menu: bool) -> Option<String> {
     }
 }
 
-fn confirm_interpreter(path: &str, reason: &str) -> Option<u32> {
+fn confirm_interpreter(path: &str, reason: &str, input: &mut Controls) -> bool {
     let mut line = [0; 65];
     eprintln!("Interpreter mode. Press A or send continue to play.");
     loop {
         display::interpreter(path, reason);
-        let input = process_events_and_scan_input();
+        input.scan();
         let cmd = debug_readline(&mut line);
-        if input.pressed & 2 != 0 || cmd == Some("quit") {
-            return None;
+        if input.pressed & B != 0 || cmd == Some("quit") {
+            return false;
         }
-        if input.pressed & (1 | TOUCH) != 0 || cmd == Some("continue") {
-            // Suppress the confirmation gesture through its release.
-            return Some(input.held & (1 | TOUCH));
+        if input.pressed & A != 0 || input.tapped || cmd == Some("continue") {
+            input.consume_confirm();
+            return true;
         }
     }
 }
@@ -101,14 +104,15 @@ fn status(emu: &Emulator, lcd: &Lcd, pad: &Mouse) {
     let (heap, guest) = memory::usage();
     let (x, y) = pad.position();
     eprintln!(
-        "ins={} eip={:08x} host={}K guest={}K mouse={}x{} buttons={}",
+        "ins={} eip={:08x} host={}K guest={}K mouse={}x{} buttons={} clock_ms={}",
         emu.insns,
         emu.cpu.eip,
         heap / 1024,
         guest / 1024,
         x,
         y,
-        pad.buttons
+        pad.buttons,
+        crate::host_time_ms()
     );
     hardware_status();
     lcd.status();
@@ -178,7 +182,7 @@ fn replay(emu: &mut Emulator) -> Result<()> {
     Ok(())
 }
 
-fn launch(exe: String, mut carried: u32) -> Result<()> {
+fn launch(exe: String, input: &mut Controls) -> Result<()> {
     eprintln!("wemu: {exe}");
     let cfg = RunConfig {
         exe: PathBuf::from(exe),
@@ -215,11 +219,8 @@ fn launch(exe: String, mut carried: u32) -> Result<()> {
     if let Some(reason) = fallback {
         eprintln!("AOT fallback: {reason}");
         // Journal replays are unattended and do not consume live input.
-        if !cfg!(feature = "replay") {
-            let Some(held) = confirm_interpreter(path.as_str(), reason) else {
-                return Ok(());
-            };
-            carried = held;
+        if !cfg!(feature = "replay") && !confirm_interpreter(path.as_str(), reason, input) {
+            return Ok(());
         }
     }
     display::initialize();
@@ -246,11 +247,12 @@ fn launch(exe: String, mut carried: u32) -> Result<()> {
                 events.push(Event::MouseMove { x, y });
                 input_hwnd = lcd.hwnd;
             }
-            let mut input = process_events_and_scan_input();
-            // A tap on an EXE in the browser must not click inside the game.
-            carried &= input.held;
-            input.held &= !carried;
+            input.scan();
+            let paused = pad.panel.menu.is_some();
             pad.update(input, now, &mut events);
+            if paused != pad.panel.menu.is_some() {
+                super::time::set_paused(!paused);
+            }
             if let Some(cmd) = debug_readline(&mut line) {
                 console(cmd, &emu, &lcd, &mut pad, &mut events);
             }
@@ -264,7 +266,19 @@ fn launch(exe: String, mut carried: u32) -> Result<()> {
             }
             last_input = now;
         }
+        if pad.panel.menu.is_some() {
+            lcd.update(&mut emu, &mut pad)?;
+            while time_us().wrapping_sub(last_input) < 6500 {
+                core::hint::spin_loop();
+            }
+            continue;
+        }
         let outcome = emu.run_until_yield(6);
+        if lcd.hwnd != 0 {
+            if let Some((x, y)) = emu.hle.take_cursor_warp(lcd.hwnd) {
+                pad.follow_guest(x, y);
+            }
+        }
         lcd.update(&mut emu, &mut pad)?;
         match outcome {
             Ok(RunOutcome::Stopped(stop)) => {
@@ -294,13 +308,12 @@ fn launch(exe: String, mut carried: u32) -> Result<()> {
     Ok(())
 }
 
-fn wait_for_back(title: &CStr, detail: &CStr) {
+fn wait_for_back(title: &CStr, detail: &CStr, input: &mut Controls) {
     let mut line = [0; 65];
     loop {
         display::notice(title, detail);
-        let input = process_events_and_scan_input();
-        if input.pressed & (2 | three_dos::TOUCH) != 0 || debug_readline(&mut line) == Some("quit")
-        {
+        input.scan();
+        if input.pressed & B != 0 || input.tapped || debug_readline(&mut line) == Some("quit") {
             return;
         }
     }
@@ -309,11 +322,12 @@ fn wait_for_back(title: &CStr, detail: &CStr) {
 #[no_mangle]
 pub unsafe extern "C" fn main(argc: i32, argv: *const *const c_char) -> i32 {
     let from_menu = argc > 0 && !argv.is_null();
-    let carried = if from_menu {
-        process_events_and_scan_input().held & (1 | three_dos::TOUCH)
-    } else {
-        0
-    };
+    three_dos::enable_new3ds_inputs();
+    let mut input = Controls::default();
+    if from_menu {
+        input.scan();
+        input.consume_confirm();
+    }
     eprintln!("wemu / 3DOS");
     hardware_status();
     let selected = if from_menu && argc > 1 {
@@ -326,10 +340,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const c_char) -> i32 {
     };
     let exe = selected
         .map(str::to_string)
-        .or_else(|| prompt_for_exe(from_menu));
+        .or_else(|| prompt_for_exe(from_menu, &mut input));
     if let Some(exe) = exe {
         display::message(c"Loading Windows EXE...", false);
-        match fs::with_mount(|| Ok(launch(exe, carried))) {
+        match fs::with_mount(|| Ok(launch(exe, &mut input))) {
             Ok(Ok(())) => eprintln!("wemu finished"),
             error => {
                 eprintln!("Launch failed {error:?}");
@@ -337,7 +351,11 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const c_char) -> i32 {
                     display::message(c"Stopped. Check the USB log.", true);
                     return 1;
                 }
-                wait_for_back(c"Game stopped", c"Check the EXE and its game files.");
+                wait_for_back(
+                    c"Game stopped",
+                    c"Check the EXE and its game files.",
+                    &mut input,
+                );
             }
         }
     }
@@ -354,6 +372,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const c_char) -> i32 {
     loop {
         let result = d3_return_to_menu(1, focus);
         eprintln!("Menu return failed {result}");
-        wait_for_back(c"Menu unavailable", c"Check /3dos/menu.3dox and retry.");
+        wait_for_back(
+            c"Menu unavailable",
+            c"Check /3dos/menu.3dox and retry.",
+            &mut input,
+        );
     }
 }

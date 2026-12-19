@@ -20,7 +20,7 @@ replay = []
 
 [dependencies]
 sha2 = { version = "0.10.9", default-features = false, optional = true }
-three-dos = { path = "../../3dos/sdk", features = ["usb-debug"] }
+three-dos = { path = "../../3dos/3ds/sdk", features = ["usb-debug"] }
 dlmalloc = "0.2.14"
 encoding_rs = { version = "0.8.35", default-features = false }
 hashbrown = { version = "0.16.1", default-features = false, features = ["default-hasher", "inline-more"] }

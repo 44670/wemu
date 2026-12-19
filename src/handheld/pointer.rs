@@ -1,18 +1,65 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Guest coordinates and the LCD overlay share the same fit and zoom geometry.
 
+pub fn scale(cols: usize) -> usize {
+    if cols == 800 {
+        2
+    } else {
+        1
+    }
+}
+
 pub fn fit(cols: usize, width: usize, height: usize) -> (usize, usize) {
-    let w = (240 * width * (cols / 400) / height).clamp(1, cols);
-    let h = (400 * height / width).clamp(1, 240);
+    let scale = scale(cols);
+    let w = (240 * width * scale / height).clamp(1, cols);
+    let h = (cols / scale * height / width).clamp(1, 240);
     (w, h)
 }
 
-pub fn crop(width: usize, height: usize, (x, y): (u32, u32)) -> (usize, usize, usize, usize) {
-    let w = width.min(400);
+pub fn crop(
+    cols: usize,
+    width: usize,
+    height: usize,
+    (x, y): (u32, u32),
+) -> (usize, usize, usize, usize) {
+    let w = width.min(cols / scale(cols));
     let h = height.min(240);
     let left = (x as usize).saturating_sub(w / 2).min(width - w);
     let top = (y as usize).saturating_sub(h / 2).min(height - h);
     (left, top, w, h)
+}
+
+/// Ignore the margins around a letterboxed client. A zoomed drag uses the
+/// crop from pen-down so that holding the pen still cannot pan the image.
+pub fn from_touch(
+    width: usize,
+    height: usize,
+    focus: Option<(u32, u32)>,
+    x: u16,
+    y: u16,
+) -> Option<(u32, u32)> {
+    let (left, top, w, h) = if let Some(anchor) = focus {
+        crop(320, width, height, anchor)
+    } else {
+        let (w, h) = fit(320, width, height);
+        (0, 0, w, h)
+    };
+    let u = usize::from(x).checked_sub((320 - w) / 2)?;
+    let v = usize::from(y).checked_sub((240 - h) / 2)?;
+    if u >= w || v >= h {
+        return None;
+    }
+    if focus.is_some() {
+        return Some(((left + u) as u32, (top + v) as u32));
+    }
+    let map = |value: usize, extent: usize, size: usize| {
+        if extent == 1 {
+            size / 2
+        } else {
+            (value * (size - 1) + (extent - 1) / 2) / (extent - 1)
+        }
+    };
+    Some((map(u, w, width) as u32, map(v, h, height) as u32))
 }
 
 pub fn project(
@@ -20,15 +67,15 @@ pub fn project(
     width: usize,
     height: usize,
     pos: (u32, u32),
-    zoom: bool,
+    focus: Option<(u32, u32)>,
 ) -> (usize, usize) {
     let (x, y) = (pos.0 as usize, pos.1 as usize);
-    if zoom {
-        let (left, top, w, h) = crop(width, height, pos);
-        let scale = cols / 400;
+    if let Some(anchor) = focus {
+        let (left, top, w, h) = crop(cols, width, height, anchor);
+        let scale = scale(cols);
         return (
-            (cols - w * scale) / 2 + (x - left) * scale,
-            (240 - h) / 2 + y - top,
+            (cols - w * scale) / 2 + x.saturating_sub(left).min(w - 1) * scale,
+            (240 - h) / 2 + y.saturating_sub(top).min(h - 1),
         );
     }
     let (w, h) = fit(cols, width, height);
@@ -60,7 +107,7 @@ pub fn draw(page: &mut [u16], (x, y): (usize, usize)) {
     ];
     let cols = page.len() / 240;
     // Two adjacent columns form one square pixel in wide mode.
-    let scale = cols / 400;
+    let scale = scale(cols);
     for (dy, row) in ARROW.iter().enumerate().take(240 - y) {
         for (dx, &dot) in row.iter().enumerate() {
             let color = match dot {

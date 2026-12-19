@@ -369,6 +369,8 @@ pub struct Hle {
     key_pressed: [u8; 256],
     cursor_x: u32,
     cursor_y: u32,
+    #[cfg(any(target_os = "none", test))]
+    pending_cursor_warp: bool,
     cursor_handle: u32,
     cursor_count: i32,
     next_window_handle: u32,
@@ -1190,6 +1192,8 @@ impl Hle {
             key_pressed: [0; 256],
             cursor_x: 0,
             cursor_y: 0,
+            #[cfg(any(target_os = "none", test))]
+            pending_cursor_warp: false,
             cursor_handle: 1, // Same default arrow handle as LoadCursor.
             cursor_count: 0,
             next_window_handle: 0x0002_0001,
@@ -1661,6 +1665,17 @@ impl Hle {
     /// The cursor shape and the ShowCursor display count are independent.
     pub fn cursor_visible(&self) -> bool {
         self.cursor_handle != 0 && self.cursor_count >= 0
+    }
+
+    /// Move a relative pointing device to the guest's new client position.
+    /// Ordinary mouse messages never schedule a warp back to the frontend.
+    #[cfg(any(target_os = "none", test))]
+    pub(crate) fn take_cursor_warp(&mut self, hwnd: u32) -> Option<(i32, i32)> {
+        if !core::mem::take(&mut self.pending_cursor_warp) {
+            return None;
+        }
+        let (left, top) = self.mouse_client_origin(hwnd);
+        Some(((self.cursor_x as i32).saturating_sub(left), (self.cursor_y as i32).saturating_sub(top)))
     }
 
     pub fn post_mouse_move(&mut self, x: u32, y: u32) {
@@ -6101,6 +6116,30 @@ mod hle_base_tests {
         assert_eq!(hle.finish_async_callback(), 0x2222_2222);
         assert_eq!(hle.finish_async_callback(), 0x1111_1111);
         assert_eq!(hle.finish_async_callback(), 0);
+    }
+
+    #[test]
+    fn guest_warp_is_delivered_once_in_client_coordinates() {
+        let mut emu = Emulator::new();
+        let hwnd = 0x0002_0001;
+        emu.hle.register_window(test_window(
+            hwnd, 0, WindowRect { left: 10, top: 20, right: 300, bottom: 250 }, WS_CAPTION,
+        ));
+        let sp = 0x1100_0000;
+        emu.memory.map(sp, 4096, PagePerm::READ | PagePerm::WRITE).unwrap();
+        emu.cpu.set_reg(Reg::Esp, sp);
+        let name = "SetCursorPos";
+        let callback = super::callback_for(name);
+        let entry = HleEntry { addr: 0, dll: "user32.dll", name, callback };
+        let (left, top) = emu.hle.mouse_client_origin(hwnd);
+        emu.memory.write_u32(sp + 4, (left + 41) as u32).unwrap();
+        emu.memory.write_u32(sp + 8, (top + 19) as u32).unwrap();
+        assert_eq!(callback(&mut emu, &entry), HleResult::Retn(8));
+        assert!(emu.hle.input_messages.is_empty());
+        assert_eq!(emu.hle.take_cursor_warp(hwnd), Some((41, 19)));
+        assert_eq!(emu.hle.take_cursor_warp(hwnd), None);
+        emu.hle.post_mouse_move_client(hwnd, 43, 21);
+        assert_eq!(emu.hle.take_cursor_warp(hwnd), None);
     }
 
     #[test]

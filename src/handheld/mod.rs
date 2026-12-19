@@ -109,17 +109,29 @@ pub mod sync {
 
 pub mod time {
     pub use core::time::Duration;
+
+    // Only the ARM11 foreground owns the Win32 clock. The player UI
+    // continues to use the free-running SDK timer while the game is paused.
+    static mut LAST_US: u32 = 0;
+    static mut CLOCK_US: u64 = 0;
+    static mut PAUSED: bool = false;
+
+    pub(super) fn set_paused(paused: bool) {
+        Instant::now();
+        unsafe { PAUSED = paused };
+    }
+
     #[derive(Clone, Copy, Debug, Ord, PartialOrd, Eq, PartialEq)]
     pub struct Instant(Duration);
     impl Instant {
         pub fn now() -> Self {
-            // Only the foreground samples this clock. Extend the SDK's
-            // wrapping microsecond timer before converting to milliseconds.
-            static mut CLOCK: u64 = 0;
             let us = three_dos::time_us();
             unsafe {
-                CLOCK += us.wrapping_sub(CLOCK as u32) as u64;
-                Self(Duration::from_micros(CLOCK))
+                if !PAUSED {
+                    CLOCK_US += us.wrapping_sub(LAST_US) as u64;
+                }
+                LAST_US = us;
+                Self(Duration::from_micros(CLOCK_US))
             }
         }
         pub fn duration_since(self, old: Self) -> Duration {
@@ -164,6 +176,7 @@ impl core::ops::AddAssign<time::Duration> for time::Instant {
 mod aot;
 mod display;
 mod input;
+mod panel;
 mod player;
 mod pointer;
 pub(crate) mod text;

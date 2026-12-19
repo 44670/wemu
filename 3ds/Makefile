@@ -39,6 +39,6 @@ $(APP).elf: sdk rust
 	    $(D3_ROOT)/build/sdk-ff.o $(D3_ROOT)/build/sdk-menu.o -lgcc -Wl,--end-group -o $@
 $(APP).3dox: $(APP).elf wemu.icon
 	$(CROSS)objcopy -O binary $< $(APP).bin
-	python3 $(D3_ROOT)/tools/d3ox.py pack $(APP).bin $@ --bss-from-elf $< --icon wemu.icon
+	python3 $(D3_ROOT)/3ds/tools/d3ox.py pack $(APP).bin $@ --bss-from-elf $< --icon wemu.icon
 run: all
-	python3 $(D3_ROOT)/tools/d3ox.py reload $(APP).3dox
+	python3 $(D3_ROOT)/3ds/tools/d3ox.py reload $(APP).3dox

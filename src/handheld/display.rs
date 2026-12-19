@@ -2,7 +2,10 @@
 //! Preserve the guest aspect ratio on a panel whose wide-mode columns
 //! have half the physical pitch of its rows.
 use super::input::{Mouse, BUTTON_Y};
-use super::pointer;
+use super::{
+    panel::{Keyboard, Menu, Mode, Panel, ITEMS},
+    pointer,
+};
 use crate::{hle, Emulator, Error, Result};
 use alloc::vec::Vec;
 use core::ffi::{c_char, CStr};
@@ -50,7 +53,7 @@ fn touchpad(mouse: &Mouse) {
             c"Y  ZOOM"
         },
     );
-    label(201, 13, 1, MUTED, c"START+SELECT  EXIT");
+    label(223, 13, 1, MINT, c"START  MENU");
     box_at(8, 34, 304, 155, GRID);
     box_at(9, 35, 302, 153, PAD);
     for y in (46..184).step_by(12) {
@@ -58,17 +61,18 @@ fn touchpad(mouse: &Mouse) {
             box_at(x, y, 2, 2, GRID);
         }
     }
-    box_at(71, 85, 178, 48, PAD);
+    box_at(50, 80, 220, 64, PAD);
     label(82, 94, 2, MINT, c"SLIDE TO MOVE");
-    label(76, 117, 1, MUTED, c"TAP CLICK  /  TAP+HOLD DRAG");
+    label(79, 117, 1, WHITE, c"TAP CLICK  /  TAP+HOLD DRAG");
+    label(107, 151, 1, MUTED, c"SELECT  KEYBOARD");
     if let Some((x, y)) = mouse.touch() {
         dot(x.into(), y.into(), 9, MINT);
         dot(x.into(), y.into(), 6, INK);
     }
     let y = BUTTON_Y as i32;
     for (left, pressed, color, text) in [
-        (8, mouse.buttons & 1 != 0, MINT, c"L/A  LEFT"),
-        (162, mouse.buttons & 2 != 0, GOLD, c"R/B RIGHT"),
+        (8, mouse.buttons & 1 != 0, MINT, c"L   LEFT"),
+        (162, mouse.buttons & 2 != 0, GOLD, c"R   RIGHT"),
     ] {
         box_at(left, y, 150, 37, if pressed { color } else { PAD });
         box_at(left, y, 150, 2, color);
@@ -77,6 +81,128 @@ fn touchpad(mouse: &Mouse) {
             y + 12,
             2,
             if pressed { INK } else { WHITE },
+            text,
+        );
+    }
+}
+
+fn pause_menu(panel: Panel, selected: Menu) {
+    box_at(0, 0, 320, 240, INK);
+    label(15, 12, 2, WHITE, c"wemu");
+    dot(76, 18, 3, GOLD);
+    label(88, 15, 1, GOLD, c"PAUSED");
+    label(231, 15, 1, MUTED, c"START  BACK");
+    for (i, &item) in ITEMS.iter().enumerate() {
+        let y = Panel::row_y(i);
+        let current = i == selected.row();
+        let color = if item == Menu::Exit { GOLD } else { MINT };
+        let bg = if current { color } else { PAD };
+        box_at(12, y, 296, 30, bg);
+        let active = matches!(
+            (item, panel.mode),
+            (Menu::Touchpad, Mode::Touchpad)
+                | (Menu::Keyboard, Mode::Keyboard)
+                | (Menu::Direct, Mode::Direct)
+        );
+        if active {
+            dot(292, y + 15, 4, if current { INK } else { MINT });
+        }
+        let title = if current {
+            selected.label()
+        } else {
+            item.label()
+        };
+        pixel_font::draw(
+            1,
+            23,
+            y + 3,
+            2,
+            if current {
+                INK
+            } else if item == Menu::Exit {
+                GOLD
+            } else {
+                WHITE
+            },
+            title,
+        );
+    }
+    if selected == Menu::ConfirmExit {
+        label(
+            17,
+            221,
+            1,
+            GOLD,
+            c"A  Exit and lose unsaved progress   B  Cancel",
+        );
+    } else {
+        label(
+            17,
+            221,
+            1,
+            MUTED,
+            c"D-pad  Move     A  Choose     B  Resume",
+        );
+    }
+}
+
+fn keyboard(keys: Keyboard) {
+    box_at(0, 0, 320, 240, INK);
+    label(9, 10, 2, WHITE, c"Keyboard");
+    label(124, 14, 1, MUTED, c"SELECT  BACK");
+    label(237, 14, 1, MINT, c"START  MENU");
+    keys.keys(|x, y, w, key| {
+        let text = key.legend();
+        let scale = if text.len() as i32 * 12 <= w { 2 } else { 1 };
+        let active = keys.active == Some(key.vk) || keys.latched(key.vk);
+        let action = matches!(key.vk, 0 | 8 | 13 | 27 | 46);
+        let bg = if active {
+            MINT
+        } else if action {
+            GRID
+        } else {
+            PAD
+        };
+        let ink = if active {
+            INK
+        } else if key.vk == 13 {
+            MINT
+        } else if action {
+            GOLD
+        } else {
+            WHITE
+        };
+        box_at(x, y, w, 30, bg);
+        box_at(x + 2, y + 28, w - 4, 2, if active { WHITE } else { GRID });
+        pixel_font::draw(
+            1,
+            x + (w - text.len() as i32 * 6 * scale) / 2,
+            y + (28 - 12 * scale) / 2,
+            scale as u32,
+            ink,
+            text,
+        );
+    });
+}
+
+fn direct_legend() {
+    pixel_font::draw(0, 32, 34, 2, MINT, "wemu  /  Direct touch");
+    for (row, text) in [
+        "Touch the lower screen to click or drag.",
+        "L / R    Left / right mouse button",
+        "A / B    Enter / Escape     X    Space",
+        "Y        Zoom               D-pad    Arrows",
+        "SELECT   Keyboard           START    Menu",
+    ]
+    .iter()
+    .enumerate()
+    {
+        pixel_font::draw(
+            0,
+            32,
+            86 + row as i32 * 23,
+            1,
+            if row == 0 { WHITE } else { MUTED },
             text,
         );
     }
@@ -235,11 +361,11 @@ fn resample(
     focus: Option<(u32, u32)>,
     pixel: impl Fn(usize, usize) -> u16,
 ) {
-    let xscale = cols / 400;
+    let xscale = pointer::scale(cols);
     // A wide panel has two columns per square pixel. In reading mode
     // preserve every guest row, keeping the pointer inside the crop.
     if let Some(pos) = focus {
-        let (left, top, w, h) = pointer::crop(width, height, pos);
+        let (left, top, w, h) = pointer::crop(cols, width, height, pos);
         for row in 0..h {
             let start = (row + (240 - h) / 2) * cols + (cols - w * xscale) / 2;
             for (col, dst) in out[start..start + w * xscale]
@@ -268,7 +394,9 @@ fn resample(
 pub struct Lcd {
     generation: u64,
     surface: (u32, u32, u32),
-    top: Vec<u16>,
+    image: Vec<u16>,
+    panel: Panel,
+    legend_pages: u8,
     rgba: Vec<u8>,
     pad: (u8, Option<(u16, u16)>),
     focus: Option<(u32, u32)>,
@@ -285,7 +413,9 @@ impl Lcd {
         Self {
             generation: 0,
             surface: (0, 0, 0),
-            top: vec![0; cols * 240],
+            image: vec![0; cols * 240],
+            panel: Panel::default(),
+            legend_pages: 0,
             rgba: Vec::new(),
             pad: (255, None),
             focus: None,
@@ -301,20 +431,34 @@ impl Lcd {
         let generation = hle::presentation_generation(emu);
         let pad = (mouse.buttons, mouse.touch());
         let visible = emu.hle.cursor_visible();
-        let mut focus = mouse.zoom.then(|| mouse.position());
-        let redraw = generation != self.generation || focus != self.focus;
+        let mut focus = mouse.focus();
+        let panel_changed = self.panel != mouse.panel;
+        let direct = mouse.panel.mode == Mode::Direct;
+        let switch = direct != (self.cols == 320);
+        let redraw = generation != self.generation || focus != self.focus || switch;
         let cursor = (visible && self.surface.0 != 0).then(|| mouse.position());
-        if !redraw && pad == self.pad && cursor == self.cursor {
+        if !redraw && !panel_changed && pad == self.pad && cursor == self.cursor {
             return Ok(());
         }
         let start = three_dos::time_us();
-        if start.wrapping_sub(self.last) < 12_000 {
+        if !panel_changed && start.wrapping_sub(self.last) < 12_000 {
             return Ok(());
         }
-        let mut changed = pad != self.pad || cursor != self.cursor;
+        if switch {
+            video::set_top_mode(if direct { TopMode::Mono } else { TopMode::Wide });
+            self.cols = if direct {
+                320
+            } else {
+                video::top_mode().width()
+            };
+            self.image.resize(self.cols * 240, 0);
+            self.image.fill(0);
+            self.legend_pages = if direct { 2 } else { 0 };
+        }
+        let mut changed = panel_changed || pad != self.pad || cursor != self.cursor;
         if redraw {
             if self.focus.is_some() != focus.is_some() {
-                self.top.fill(0);
+                self.image.fill(0);
             }
             if let Some((handle, w, h)) = emu.presentation_screenshot_surface() {
                 if w == 0 || h == 0 || w > 4096 || h > 4096 {
@@ -332,8 +476,8 @@ impl Lcd {
                         .map_or(0, |window| window.hwnd);
                     self.surface = (handle, w, h);
                     mouse.resize(w, h);
-                    focus = mouse.zoom.then(|| mouse.position());
-                    self.top.fill(0);
+                    focus = mouse.focus();
+                    self.image.fill(0);
                     eprintln!(
                         "LCD {}x{} -> {}x240 hwnd={:08x}",
                         w, h, self.cols, self.hwnd
@@ -342,16 +486,16 @@ impl Lcd {
                 let (width, height) = (w as usize, h as usize);
                 if let Some((source, pitch)) = hle::rgb565_source(emu, handle)? {
                     if focus.is_none() && (w, h, self.cols) == (640, 480, 800) {
-                        draw_640(&mut self.top, source, pitch);
+                        draw_640(&mut self.image, source, pitch);
                     } else {
-                        resample(&mut self.top, self.cols, width, height, focus, |x, y| {
+                        resample(&mut self.image, self.cols, width, height, focus, |x, y| {
                             let i = y * pitch + x * 2;
                             u16::from_le_bytes([source[i], source[i + 1]])
                         });
                     }
                 } else {
                     hle::surface_rgba_rect(emu, handle, 0, 0, w as i32, h as i32, &mut self.rgba)?;
-                    resample(&mut self.top, self.cols, width, height, focus, |x, y| {
+                    resample(&mut self.image, self.cols, width, height, focus, |x, y| {
                         let i = 4 * (y * width + x);
                         let px = &self.rgba[i..i + 3];
                         ((px[0] as u16 >> 3) << 11)
@@ -371,19 +515,28 @@ impl Lcd {
             let (handle, width, height) = self.surface;
             self.cursor = (visible && handle != 0).then(|| mouse.position());
             video::with_framebuffers(|fb| {
-                video::copy_rgb565(fb.top, &self.top);
+                if direct && self.legend_pages > 0 {
+                    fb.top.fill(INK);
+                }
+                let dst = if direct { fb.bottom } else { fb.top };
+                video::copy_rgb565(dst, &self.image);
                 if let Some(pos) = self.cursor {
-                    let point = pointer::project(
-                        self.cols,
-                        width as usize,
-                        height as usize,
-                        pos,
-                        mouse.zoom,
-                    );
-                    pointer::draw(fb.top, point);
+                    let point =
+                        pointer::project(self.cols, width as usize, height as usize, pos, focus);
+                    pointer::draw(dst, point);
                 }
             });
-            touchpad(mouse);
+            if direct && self.legend_pages > 0 {
+                direct_legend();
+                self.legend_pages -= 1;
+            }
+            match (mouse.panel.menu, mouse.panel.mode) {
+                (Some(menu), _) => pause_menu(mouse.panel, menu),
+                (_, Mode::Keyboard) => keyboard(mouse.panel.keyboard),
+                (_, Mode::Touchpad) => touchpad(mouse),
+                (_, Mode::Direct) => (),
+            }
+            self.panel = mouse.panel;
             video::present();
             self.last = three_dos::time_us();
             self.present_us += self.last.wrapping_sub(start) as u64;
@@ -393,8 +546,12 @@ impl Lcd {
         Ok(())
     }
     pub fn status(&self) {
+        eprintln!(
+            "mode={:?} menu={:?} columns={}",
+            self.panel.mode, self.panel.menu, self.cols
+        );
         let hash = three_dos::crc32(0, unsafe {
-            core::slice::from_raw_parts(self.top.as_ptr().cast(), self.top.len() * 2)
+            core::slice::from_raw_parts(self.image.as_ptr().cast(), self.image.len() * 2)
         });
         eprintln!(
             "frames={} surface={}x{} crc={:08x} present_us={} time_us={} cursor={}",
