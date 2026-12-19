@@ -22,6 +22,7 @@ pub mod debugger;
 pub mod guest_path;
 pub mod hle;
 pub mod journal;
+mod kernel;
 pub mod memory;
 #[cfg(not(any(target_arch = "wasm32", target_os = "none")))]
 pub(crate) mod native_zip;
@@ -29,7 +30,23 @@ pub mod pe;
 pub mod png;
 #[cfg(all(target_os = "linux", feature = "aot-profile"))]
 mod profile;
+mod runtime;
 pub mod text_encoding;
+
+pub use runtime::GuestThread as HleTask;
+
+// Keep the native fused decoder on a cache-line boundary so unrelated HLE
+// growth does not shift every branch/fetch position in its large instruction body.
+#[cfg(all(
+    not(debug_assertions),
+    target_os = "linux",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
+core::arch::global_asm!(
+    ".pushsection .text.wemu_cpu_batch,\"ax\",@progbits",
+    ".p2align 6",
+    ".popsection",
+);
 
 use std::fmt::Write as _;
 #[cfg(not(target_os = "none"))]
@@ -457,23 +474,6 @@ pub struct RunWaitSummary {
     pub next_wake_ms: Option<u32>,
 }
 
-#[derive(Clone)]
-pub struct HleTask {
-    pub id: u32,
-    pub cpu: Cpu,
-    pub wait: HleWaitState,
-}
-
-impl HleTask {
-    fn new(id: u32, cpu: Cpu) -> Self {
-        Self {
-            id,
-            cpu,
-            wait: HleWaitState::Ready,
-        }
-    }
-}
-
 #[cfg(debug_assertions)]
 #[derive(Clone, Copy)]
 struct EipHistoryEntry {
@@ -606,6 +606,11 @@ pub struct Emulator {
     scheduler_tick_ms: u64,
     pub hle_tasks: Vec<HleTask>,
     current_hle_task: usize,
+    thread_scheduler: runtime::ThreadScheduler,
+    kernel_waits: kernel::KernelWaits,
+    vfs_waiters: std::collections::HashMap<u32, usize>,
+    process_peb_base: u32,
+    guest_idle_ms: u64,
     ui_clock_start_ms: Option<u64>,
     state_interval: Option<Duration>,
     state_start: Option<Instant>,
@@ -651,8 +656,13 @@ impl Emulator {
             snapshot_presented_generation: 0,
             scheduler_frame: 0,
             scheduler_tick_ms: DEFAULT_SCHEDULER_TICK_MS,
-            hle_tasks: vec![HleTask::new(1, Cpu::new())],
+            hle_tasks: vec![HleTask::active(1)],
             current_hle_task: 0,
+            thread_scheduler: runtime::ThreadScheduler::default(),
+            kernel_waits: kernel::KernelWaits::default(),
+            vfs_waiters: std::collections::HashMap::new(),
+            process_peb_base: 0,
+            guest_idle_ms: 0,
             ui_clock_start_ms: None,
             state_interval: None,
             state_start: None,
@@ -986,35 +996,23 @@ impl Emulator {
             (teb_base, peb_base)
         };
         self.memory.write_u32(teb_base, 0xffff_ffff)?;
+        self.memory
+            .write_u32(teb_base + 4, stack_base + stack_size)?;
+        self.memory.write_u32(teb_base + 8, stack_base)?;
         self.memory.write_u32(teb_base + 0x18, teb_base)?;
+        self.memory.write_u32(teb_base + 0x20, 1)?;
+        self.memory.write_u32(teb_base + 0x24, 1)?;
         // Old PE stubs read TEB/PEB fields directly through FS instead of
         // calling IsDebuggerPresent, so keep the core self/PEB layout real.
         self.memory.write_u32(teb_base + 0x30, peb_base)?;
+        self.process_peb_base = peb_base;
         self.memory.write_u8(peb_base + 0x02, 0)?;
         self.cpu.set_segment_base(4, teb_base);
         self.cpu.set_eflags(cpu::FLAG_IF | 0x2);
-        let dll_entries = self.hle.dll_process_attach_entries();
-        if !dll_entries.is_empty() {
-            let chain_esp = stack_top.wrapping_sub((dll_entries.len() as u32) * 16);
-            for (index, (module, entry)) in dll_entries.iter().enumerate() {
-                let frame = chain_esp.wrapping_add((index as u32) * 16);
-                let next = dll_entries
-                    .get(index + 1)
-                    .map(|(_, next_entry)| *next_entry)
-                    .unwrap_or(exe_entry);
-                self.memory.write_u32(frame, next)?;
-                self.memory.write_u32(frame + 4, *module)?;
-                self.memory.write_u32(frame + 8, 1)?; // DLL_PROCESS_ATTACH
-                self.memory.write_u32(frame + 12, 0)?;
-                if index == 0 {
-                    self.cpu.eip = *entry;
-                    self.cpu.set_reg(cpu::Reg::Esp, frame);
-                    self.cpu.set_reg(cpu::Reg::Ebp, frame);
-                }
-            }
-        }
         self.image = Some(image);
         self.reset_hle_tasks();
+        self.register_main_thread_memory(stack_base, stack_size, teb_base);
+        hle::start_process_initialization(self)?;
         Ok(())
     }
 
@@ -1044,11 +1042,26 @@ impl Emulator {
             self.maybe_print_state(false);
             if !self.backend.uses_wall_clock() {
                 self.refresh_guest_time();
-                self.hle.pump_timers(self.guest_time_ms, 0);
-                self.pump_journal();
-                self.wake_hle_tasks()?;
-                if let Some(reason) = self.handle_headless_wait()? {
-                    return Ok(reason);
+                if self.guest_time_ms >= self.hle.next_user_timer_check_ms {
+                    self.hle.pump_timers(self.guest_time_ms, 0);
+                }
+                if self.journal.is_due(self.guest_time_ms) {
+                    self.pump_journal();
+                }
+                // One runnable thread has no wake, handoff or idle-wait work.
+                // Keep this guard at the service boundary so its common case
+                // avoids entering each of the out-of-line scheduler helpers.
+                if self.hle_tasks.len() != 1 || !self.hle_tasks[0].is_runnable() {
+                    self.wake_hle_tasks()?;
+                    self.schedule_ready_threads();
+                    if let Some(reason) = self.handle_headless_wait()? {
+                        return Ok(reason);
+                    }
+                    // Advancing virtual idle time does not complete the parked
+                    // API. Service its deadline before executing guest code.
+                    if self.current_hle_task_waiting() {
+                        continue;
+                    }
                 }
                 if hle::dispatch_due_mm_timer_interrupt(self) {
                     continue;
@@ -1063,7 +1076,7 @@ impl Emulator {
                     .saturating_mul(HEADLESS_INSNS_PER_MS);
                 let end = next_guest_ms.min(self.max_insns);
                 if end > self.insns {
-                    self.run_plain_cpu_batch(end)?
+                    self.run_plain_cpu_batch(self.thread_batch_end(end))?
                 } else {
                     self.run_one_instruction()?
                 }
@@ -1083,11 +1096,20 @@ impl Emulator {
         let target = self.insns.saturating_add(instruction_budget as u64);
         let mut next_service_insns = self.insns;
         while self.insns < target {
+            self.schedule_ready_threads();
             self.maybe_print_state(false);
             if !self.backend.uses_wall_clock() {
                 self.refresh_guest_time();
                 self.hle.pump_timers(self.guest_time_ms, 0);
                 self.pump_journal();
+                self.wake_hle_tasks()?;
+                self.schedule_ready_threads();
+                if self.current_hle_task_waiting() {
+                    if let Some(reason) = self.handle_headless_wait()? {
+                        return Ok(Some(reason));
+                    }
+                    continue;
+                }
                 if hle::dispatch_due_mm_timer_interrupt(self) {
                     continue;
                 }
@@ -1146,7 +1168,9 @@ impl Emulator {
                 && self.insns < next_check_insns
                 && self.insns < self.max_insns
             {
-                self.run_plain_cpu_batch(next_check_insns.min(self.max_insns))?
+                self.run_plain_cpu_batch(
+                    self.thread_batch_end(next_check_insns.min(self.max_insns)),
+                )?
             } else {
                 self.run_one_instruction()?
             };
@@ -1166,9 +1190,10 @@ impl Emulator {
             }
             if self.hle.take_cooperative_idle() {
                 self.present_if_pending()?;
-                return Ok(RunOutcome::Waiting {
-                    next_wake_ms: self.idle_next_wake_ms(),
-                });
+                // PeekMessage returned normally: guest code after it still
+                // needs to run. Yield the host without declaring the process
+                // blocked or rotating the current thread/quota.
+                return Ok(RunOutcome::Timeout);
             }
             if self.insns >= next_check_insns
                 || hle_calls_since_service >= LIVE_HLE_SERVICE_CHECK_CALLS
@@ -1201,13 +1226,26 @@ impl Emulator {
     }
 
     fn yield_if_no_task_runnable(&mut self) -> Result<Option<RunOutcome>> {
+        self.schedule_ready_threads();
         if !self.current_hle_task_waiting() || self.select_ready_hle_task() {
+            return Ok(None);
+        }
+        // A just-parked send or queued completion can make a different owner
+        // runnable before the periodic service deadline. Settle that work at
+        // this blocking boundary before advertising an indefinite host wait.
+        self.wake_hle_tasks()?;
+        if self.select_ready_hle_task() || !self.current_hle_task_waiting() {
             return Ok(None);
         }
         hle::flush_gdi_present_if_pending(self)?;
         let summary = self.wait_summary();
         if summary.has_async_io {
-            return Ok(Some(RunOutcome::AsyncIo));
+            if self.async_vfs_pending() {
+                return Ok(Some(RunOutcome::AsyncIo));
+            }
+            return Ok(Some(RunOutcome::Waiting {
+                next_wake_ms: summary.next_wake_ms,
+            }));
         }
         if !summary.all_waiting {
             self.wake_hle_tasks()?;
@@ -1289,15 +1327,11 @@ impl Emulator {
             return Ok(Some(StopReason::MaxInstructions));
         }
         if let Some(wake_ms) = self.next_headless_wakeup_ms() {
-            let target_insns = wake_ms.saturating_mul(HEADLESS_INSNS_PER_MS);
-            if target_insns > self.insns {
-                if self.max_insns != u64::MAX && target_insns > self.max_insns {
-                    self.insns = self.max_insns;
-                    self.stopped = Some(StopReason::MaxInstructions);
-                    return Ok(Some(StopReason::MaxInstructions));
-                }
-                self.insns = target_insns;
-                self.guest_time_ms = self.insns / HEADLESS_INSNS_PER_MS;
+            if wake_ms > self.guest_time_ms {
+                self.guest_idle_ms = self
+                    .guest_idle_ms
+                    .saturating_add(wake_ms - self.guest_time_ms);
+                self.guest_time_ms = wake_ms;
                 return Ok(None);
             }
         }
@@ -1308,39 +1342,61 @@ impl Emulator {
 
     fn next_headless_wakeup_ms(&self) -> Option<u64> {
         [
-            self.hle.next_message_timer_ms(),
-            self.hle.next_mm_timer_ms(),
+            self.wait_summary()
+                .next_wake_ms
+                .map(|delay| self.guest_time_ms.saturating_add(delay as u64)),
             self.journal.next_wakeup_ms(),
+            self.next_kernel_deadline(),
         ]
         .into_iter()
         .flatten()
+        .chain(
+            self.hle_tasks
+                .iter()
+                .filter_map(|thread| match thread.wait {
+                    HleWaitState::Timeout { until_ms, .. } if until_ms != u64::MAX => {
+                        Some(until_ms)
+                    }
+                    _ => None,
+                }),
+        )
         .min()
     }
 
     pub fn wait_summary(&self) -> RunWaitSummary {
         let mut all_waiting = !self.hle_tasks.is_empty();
-        let mut has_async_io = self.async_vfs_pending();
+        let mut has_async_io = self.hle.has_inflight_vfs_requests();
         let mut next_wake_at_ms: Option<u64> = None;
 
         for task in &self.hle_tasks {
+            if task.exit_code.is_some() || task.suspend_count != 0 {
+                continue;
+            }
             match task.wait {
                 HleWaitState::Ready => {
                     all_waiting = false;
                 }
-                HleWaitState::Message { filter, .. } => {
-                    if self.hle.has_matching_message(filter) {
+                HleWaitState::Message { out, filter } => {
+                    if self.hle.has_sent_message(task.id)
+                        || if out == 0 {
+                            self.hle.has_new_thread_messages(task.id)
+                        } else {
+                            self.hle.has_matching_thread_message(task.id, filter)
+                        }
+                    {
                         all_waiting = false;
                     } else {
-                        next_wake_at_ms =
-                            min_optional(next_wake_at_ms, self.hle.next_message_timer_ms());
-                        next_wake_at_ms =
-                            min_optional(next_wake_at_ms, self.hle.next_mm_timer_ms());
+                        next_wake_at_ms = min_optional(
+                            next_wake_at_ms,
+                            self.hle.next_thread_message_timer_ms(task.id, filter),
+                        );
                         next_wake_at_ms =
                             min_optional(next_wake_at_ms, self.journal.next_wakeup_ms());
                     }
                 }
                 HleWaitState::VfsRead { request_id, .. }
-                | HleWaitState::VfsWrite { request_id, .. } => {
+                | HleWaitState::VfsWrite { request_id, .. }
+                | HleWaitState::VfsMutation { request_id, .. } => {
                     if self.hle.has_completed_vfs_request(request_id) {
                         all_waiting = false;
                     } else {
@@ -1356,10 +1412,18 @@ impl Emulator {
                         all_waiting = false;
                     } else if self.guest_time_ms >= until_ms {
                         next_wake_at_ms = min_optional(next_wake_at_ms, Some(self.guest_time_ms));
-                    } else {
+                    } else if until_ms != u64::MAX {
                         next_wake_at_ms = min_optional(next_wake_at_ms, Some(until_ms));
                     }
                 }
+                HleWaitState::Objects { id, until_ms } => {
+                    next_wake_at_ms = min_optional(next_wake_at_ms, until_ms);
+                    next_wake_at_ms = min_optional(
+                        next_wake_at_ms,
+                        self.hle.object_message_timer_ms(task.id, id),
+                    );
+                }
+                HleWaitState::SentMessage { .. } => {}
             }
         }
 
@@ -1371,25 +1435,14 @@ impl Emulator {
         }
     }
 
-    fn idle_next_wake_ms(&self) -> Option<u32> {
-        [
-            self.hle.next_message_timer_ms(),
-            self.hle.next_mm_timer_ms(),
-            self.journal.next_wakeup_ms(),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-        .map(|wake| wake.saturating_sub(self.guest_time_ms).min(u32::MAX as u64) as u32)
-    }
-
     fn async_vfs_pending(&self) -> bool {
         self.hle.pending_vfs_request_id() != 0
     }
 
     pub fn refresh_guest_time(&mut self) {
         if !self.backend.uses_wall_clock() {
-            self.guest_time_ms = self.insns / HEADLESS_INSNS_PER_MS;
+            self.guest_time_ms =
+                (self.insns / HEADLESS_INSNS_PER_MS).saturating_add(self.guest_idle_ms);
             return;
         }
         let now = host_time_ms();
@@ -1463,53 +1516,88 @@ impl Emulator {
             self.reset_hle_tasks();
         }
         let task = &mut self.hle_tasks[self.current_hle_task];
-        task.cpu = self.cpu.clone();
         task.wait = wait;
+        match wait {
+            HleWaitState::VfsRead { request_id, .. }
+            | HleWaitState::VfsWrite { request_id, .. }
+            | HleWaitState::VfsMutation { request_id, .. } => {
+                assert!(
+                    self.vfs_waiters
+                        .insert(request_id, self.current_hle_task)
+                        .is_none(),
+                    "VFS request has one waiting owner"
+                );
+            }
+            _ => {}
+        }
     }
 
     fn reset_hle_tasks(&mut self) {
         self.hle_tasks.clear();
-        self.hle_tasks.push(HleTask::new(1, self.cpu.clone()));
+        self.hle_tasks.push(HleTask::active(1));
         self.current_hle_task = 0;
+        self.hle.activate_thread_messages(1);
+        self.thread_scheduler = runtime::ThreadScheduler::default();
+        self.kernel_waits = kernel::KernelWaits::default();
+        self.vfs_waiters.clear();
+        self.guest_idle_ms = 0;
     }
 
     fn current_hle_task_waiting(&self) -> bool {
         self.hle_tasks
             .get(self.current_hle_task)
-            .is_some_and(|task| !task.wait.is_ready())
+            .is_some_and(|task| !task.is_runnable())
     }
 
     fn select_ready_hle_task(&mut self) -> bool {
         if !self.current_hle_task_waiting() {
             return false;
         }
-        let Some(index) = self.hle_tasks.iter().position(|task| task.wait.is_ready()) else {
-            return false;
-        };
-        self.current_hle_task = index;
-        self.cpu = self.hle_tasks[index].cpu.clone();
-        true
+        self.schedule_ready_threads()
     }
 
     fn wake_hle_tasks(&mut self) -> Result<()> {
+        // A sole runnable thread has no parked recipient. Timers/input were
+        // already serviced by the caller; cross-thread completions are absent.
+        if self.hle_tasks.len() == 1 && self.hle_tasks[0].is_runnable() {
+            return Ok(());
+        }
+        self.wake_waiting_hle_tasks()
+    }
+
+    fn wake_waiting_hle_tasks(&mut self) -> Result<()> {
+        hle::service_sent_messages(self);
+        for object in self.hle.changed_message_events() {
+            self.notify_kernel_object(&object)?;
+        }
+        self.expire_kernel_waits()?;
+        for request_id in self.hle.completed_vfs_request_ids() {
+            if let Some(index) = self.vfs_waiters.remove(&request_id) {
+                self.complete_hle_vfs_io(index, request_id)?;
+            }
+        }
         let now_ms = self.guest_time_ms;
-        let mut restore_current = false;
         for index in 0..self.hle_tasks.len() {
+            if self.hle_tasks[index].exit_code.is_some() {
+                continue;
+            }
             match self.hle_tasks[index].wait {
                 HleWaitState::Ready => {}
-                HleWaitState::Message { filter, .. } if self.hle.has_matching_message(filter) => {
+                HleWaitState::Message { out, filter }
+                    if if out == 0 {
+                        self.hle.has_new_thread_messages(self.hle_tasks[index].id)
+                    } else {
+                        self.hle
+                            .has_matching_thread_message(self.hle_tasks[index].id, filter)
+                    } =>
+                {
                     self.hle_tasks[index].wait = HleWaitState::Ready;
-                    restore_current |= index == self.current_hle_task;
+                    self.enqueue_ready_thread(index);
                 }
                 HleWaitState::Message { .. } => {}
-                HleWaitState::VfsRead { request_id, .. }
-                | HleWaitState::VfsWrite { request_id, .. }
-                    if self.hle.has_completed_vfs_request(request_id) =>
-                {
-                    self.complete_hle_vfs_io(index, request_id)?;
-                    restore_current |= index == self.current_hle_task;
-                }
-                HleWaitState::VfsRead { .. } | HleWaitState::VfsWrite { .. } => {}
+                HleWaitState::VfsRead { .. }
+                | HleWaitState::VfsWrite { .. }
+                | HleWaitState::VfsMutation { .. } => {}
                 HleWaitState::Timeout {
                     until_ms,
                     not_before_frame,
@@ -1517,13 +1605,10 @@ impl Emulator {
                     arg_bytes,
                 } if now_ms >= until_ms && self.scheduler_frame >= not_before_frame => {
                     self.complete_hle_timeout(index, ret_value, arg_bytes)?;
-                    restore_current |= index == self.current_hle_task;
                 }
                 HleWaitState::Timeout { .. } => {}
+                HleWaitState::Objects { .. } | HleWaitState::SentMessage { .. } => {}
             }
-        }
-        if restore_current {
-            self.cpu = self.hle_tasks[self.current_hle_task].cpu.clone();
         }
         Ok(())
     }
@@ -1534,26 +1619,36 @@ impl Emulator {
         ret_value: u32,
         arg_bytes: u32,
     ) -> Result<()> {
-        let task = &mut self.hle_tasks[task_index];
-        let esp = task.cpu.reg(Reg::Esp);
+        self.with_thread_context(task_index, |emu| {
+            emu.complete_current_wait(ret_value, arg_bytes, "timeout")
+        })?;
+        self.enqueue_ready_thread(task_index);
+        Ok(())
+    }
+
+    fn complete_current_wait(&mut self, ret_value: u32, arg_bytes: u32, kind: &str) -> Result<()> {
+        let esp = self.cpu.reg(Reg::Esp);
         let ret_addr = self.memory.read_u32(esp)?;
         #[cfg(debug_assertions)]
-        let entry_addr = task.cpu.eip;
+        let entry_addr = self.cpu.eip;
         #[cfg(debug_assertions)]
         if let Some(entry) = self.hle.entry_at(entry_addr) {
-            task.cpu.debug_finish_call_return(
+            self.cpu.debug_finish_call_return(
                 entry.addr,
                 ret_addr,
                 esp,
                 arg_bytes,
-                &format!("HLE {}!{} timeout", entry.dll, entry.name),
+                &format!("HLE {}!{} {kind}", entry.dll, entry.name),
             )?;
         }
-        task.cpu.set_reg(Reg::Eax, ret_value);
-        task.cpu
+        #[cfg(not(debug_assertions))]
+        let _ = kind;
+        self.cpu.set_reg(Reg::Eax, ret_value);
+        self.cpu
             .set_reg(Reg::Esp, esp.wrapping_add(4).wrapping_add(arg_bytes));
-        task.cpu.eip = ret_addr;
-        task.wait = HleWaitState::Ready;
+        self.cpu.eip = ret_addr;
+        self.hle_tasks[self.current_hle_task].wait = HleWaitState::Ready;
+        self.write_current_teb_error()?;
         Ok(())
     }
 
@@ -1562,85 +1657,11 @@ impl Emulator {
             return Ok(());
         };
         let wait = self.hle_tasks[task_index].wait;
-        let (ret_value, arg_bytes) = match wait {
-            HleWaitState::VfsRead {
-                request_id: wait_id,
-                buf,
-                read_out,
-                ret_transferred,
-                ret_item_size,
-                fail_value,
-                arg_bytes,
-            } if wait_id == request_id => {
-                if completion.status == 0 {
-                    let read = completion.data.len().min(completion.transferred as usize);
-                    self.memory.write_bytes(buf, &completion.data[..read])?;
-                    if read_out != 0 {
-                        self.memory.write_u32(read_out, read as u32)?;
-                    }
-                    let ret_count = if ret_item_size == 0 {
-                        read as u32
-                    } else {
-                        (read as u32) / ret_item_size
-                    };
-                    (if ret_transferred { ret_count } else { 1 }, arg_bytes)
-                } else {
-                    self.hle.last_error = completion.status;
-                    if read_out != 0 {
-                        self.memory.write_u32(read_out, 0)?;
-                    }
-                    (if ret_transferred { fail_value } else { 0 }, arg_bytes)
-                }
-            }
-            HleWaitState::VfsWrite {
-                request_id: wait_id,
-                written_out,
-                ret_transferred,
-                ret_item_size,
-                fail_value,
-                arg_bytes,
-            } if wait_id == request_id => {
-                if completion.status == 0 {
-                    if written_out != 0 {
-                        self.memory.write_u32(written_out, completion.transferred)?;
-                    }
-                    let ret_count = if ret_item_size == 0 {
-                        completion.transferred
-                    } else {
-                        completion.transferred / ret_item_size
-                    };
-                    (if ret_transferred { ret_count } else { 1 }, arg_bytes)
-                } else {
-                    self.hle.last_error = completion.status;
-                    if written_out != 0 {
-                        self.memory.write_u32(written_out, 0)?;
-                    }
-                    (if ret_transferred { fail_value } else { 0 }, arg_bytes)
-                }
-            }
-            _ => return Ok(()),
-        };
-
-        let task = &mut self.hle_tasks[task_index];
-        let esp = task.cpu.reg(Reg::Esp);
-        let ret_addr = self.memory.read_u32(esp)?;
-        #[cfg(debug_assertions)]
-        let entry_addr = task.cpu.eip;
-        #[cfg(debug_assertions)]
-        if let Some(entry) = self.hle.entry_at(entry_addr) {
-            task.cpu.debug_finish_call_return(
-                entry.addr,
-                ret_addr,
-                esp,
-                arg_bytes,
-                &format!("HLE {}!{} async-vfs", entry.dll, entry.name),
-            )?;
-        }
-        task.cpu.set_reg(Reg::Eax, ret_value);
-        task.cpu
-            .set_reg(Reg::Esp, esp.wrapping_add(4).wrapping_add(arg_bytes));
-        task.cpu.eip = ret_addr;
-        task.wait = HleWaitState::Ready;
+        self.with_thread_context(task_index, |emu| {
+            let (ret_value, arg_bytes) = hle::finish_vfs_wait(emu, wait, completion);
+            emu.complete_current_wait(ret_value, arg_bytes, "async-vfs")
+        })?;
+        self.enqueue_ready_thread(task_index);
         Ok(())
     }
 
@@ -1687,7 +1708,13 @@ impl Emulator {
     }
 
     #[cfg(not(debug_assertions))]
+    #[cfg_attr(
+        all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")),
+        unsafe(link_section = ".text.wemu_cpu_batch")
+    )]
     fn run_plain_cpu_batch(&mut self, end: u64) -> Result<Option<StopReason>> {
+        // The caller folds service/guest-quota limits into end. Keep scheduler
+        // bookkeeping outside this fused decoder's register allocation scope.
         let mut insns = self.insns;
         while insns < end {
             if self.hle.contains_addr(self.cpu.eip) {
@@ -2503,7 +2530,7 @@ mod tests {
     }
 
     #[test]
-    fn run_until_yield_reports_async_vfs_wait() {
+    fn run_until_yield_waits_for_already_started_vfs() {
         let mut emu = Emulator::new();
         emu.hle_tasks[0].wait = HleWaitState::VfsRead {
             request_id: 7,
@@ -2517,7 +2544,7 @@ mod tests {
 
         let outcome = emu.run_until_yield(0).unwrap();
 
-        assert_eq!(outcome, RunOutcome::AsyncIo);
+        assert_eq!(outcome, RunOutcome::Waiting { next_wake_ms: None });
     }
 
     #[test]
@@ -2529,8 +2556,7 @@ mod tests {
             .unwrap();
         emu.cpu.set_reg(Reg::Esp, TEST_STACK);
         emu.memory.write_u32(TEST_STACK, TEST_RET).unwrap();
-        emu.hle_tasks[0].cpu = emu.cpu.clone();
-        emu.hle_tasks[0].wait = HleWaitState::VfsRead {
+        emu.park_current_hle_task(HleWaitState::VfsRead {
             request_id: 11,
             buf: BUF,
             read_out: TEST_STACK + 4,
@@ -2538,7 +2564,7 @@ mod tests {
             ret_item_size: 0,
             fail_value: u32::MAX,
             arg_bytes: 20,
-        };
+        });
         emu.hle
             .push_completed_vfs_request_for_test(11, 0, 3, vec![1, 2, 3]);
 
@@ -2550,6 +2576,56 @@ mod tests {
         assert_eq!(emu.cpu.reg(Reg::Eax), 3);
         assert_eq!(emu.memory.read_u32(TEST_STACK + 4).unwrap(), 3);
         assert_eq!(emu.memory.read_bytes(BUF, 3).unwrap(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn failed_async_vfs_operations_resume_with_error_and_actual_count() {
+        for mutation in [false, true] {
+            let mut emu = Emulator::new();
+            emu.memory
+                .map(TEST_STACK, 0x2000, PagePerm::READ | PagePerm::WRITE)
+                .unwrap();
+            emu.cpu.set_reg(Reg::Esp, TEST_STACK);
+            emu.memory.write_u32(TEST_STACK, TEST_RET).unwrap();
+            emu.park_current_hle_task(if mutation {
+                HleWaitState::VfsMutation {
+                    request_id: 19,
+                    fail_value: u32::MAX,
+                    arg_bytes: 28,
+                    output: hle::VfsMutationOutput::None,
+                }
+            } else {
+                HleWaitState::VfsWrite {
+                    request_id: 19,
+                    written_out: TEST_STACK + 0x100,
+                    minimum_written: 0,
+                    ret_transferred: false,
+                    ret_item_size: 1,
+                    fail_value: 0,
+                    arg_bytes: 20,
+                }
+            });
+            assert!(emu.wait_summary().has_async_io);
+            emu.hle.push_completed_vfs_request_for_test(
+                19,
+                112,
+                if mutation { 0 } else { 2 },
+                vec![],
+            );
+            assert!(!emu.wait_summary().all_waiting);
+            emu.wake_hle_tasks().unwrap();
+            assert!(emu.hle_tasks[0].wait.is_ready());
+            assert_eq!(emu.cpu.eip, TEST_RET);
+            assert_eq!(
+                emu.cpu.reg(Reg::Esp),
+                TEST_STACK + if mutation { 32 } else { 24 }
+            );
+            assert_eq!(emu.cpu.reg(Reg::Eax), if mutation { u32::MAX } else { 0 });
+            assert_eq!(emu.hle.last_error, 112);
+            if !mutation {
+                assert_eq!(emu.memory.read_u32(TEST_STACK + 0x100).unwrap(), 2);
+            }
+        }
     }
 
     #[test]
@@ -2828,7 +2904,7 @@ mod tests {
     }
 
     #[test]
-    fn live_sleep_zero_yields_until_next_frame() {
+    fn live_sleep_zero_yields_guest_without_waiting_for_a_host_frame() {
         let mut emu = Emulator::new();
         emu.backend = Box::new(HeadlessBackend::new_live(640, 480));
         emu.memory
@@ -2842,21 +2918,9 @@ mod tests {
         emu.cpu.eip = sleep;
         emu.scheduler_frame = 7;
         assert_eq!(Hle::dispatch(&mut emu).unwrap(), None);
-        assert!(matches!(
-            emu.hle_tasks[0].wait,
-            HleWaitState::Timeout {
-                not_before_frame: 8,
-                ret_value: 0,
-                arg_bytes: 4,
-                ..
-            }
-        ));
-
-        emu.service_guest().unwrap();
-        assert!(matches!(
-            emu.hle_tasks[0].wait,
-            HleWaitState::Timeout { .. }
-        ));
+        assert!(emu.hle_tasks[0].wait.is_ready());
+        assert_eq!(emu.scheduler_frame, 7);
+        assert_eq!(emu.cpu.eip, 0x0040_0000);
 
         emu.scheduler_frame = 8;
         emu.service_guest().unwrap();
@@ -2980,6 +3044,7 @@ mod tests {
         let mut cpu = emu.cpu.clone();
         cpu.eip = 0x0040_1234;
         emu.hle_tasks.push(HleTask::new(2, cpu));
+        emu.enqueue_ready_thread(1);
 
         assert!(emu.select_ready_hle_task());
         assert_eq!(emu.current_hle_task, 1);
@@ -2990,7 +3055,7 @@ mod tests {
     fn message_wait_wakes_only_for_matching_filter() {
         let mut emu = Emulator::new();
         emu.hle_tasks[0].wait = HleWaitState::Message {
-            out: 0,
+            out: TEST_MSG,
             filter: MessageFilter::new(0, 0x0113, 0x0113),
         };
 
@@ -3032,7 +3097,11 @@ mod tests {
         let stop = emu.run().unwrap();
 
         assert_eq!(stop, StopReason::Breakpoint(TEST_RET));
-        assert!(emu.insns >= 10 * HEADLESS_INSNS_PER_MS);
+        assert!(emu.guest_time_ms >= 10);
+        assert!(
+            emu.insns < HEADLESS_INSNS_PER_MS,
+            "idle time must not fabricate retired instructions"
+        );
         assert_eq!(emu.memory.read_u32(TEST_MSG).unwrap(), 0);
         assert_eq!(emu.memory.read_u32(TEST_MSG + 4).unwrap(), 0x0113);
         assert_eq!(emu.memory.read_u32(TEST_MSG + 8).unwrap(), 1);

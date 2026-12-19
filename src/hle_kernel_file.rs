@@ -4,6 +4,332 @@ const TICKS_PER_SECOND: u64 = 10_000_000;
 const SECONDS_PER_DAY: u64 = 86_400;
 const DAYS_1601_TO_1970: i64 = 134_774;
 
+fn read_file_path_a(emu: &Emulator, address: u32) -> VfsResult<String> {
+    let mut bytes = Vec::new();
+    for offset in 0..32768 {
+        let addr = address.checked_add(offset).ok_or(ERROR_NOACCESS)?;
+        emu.memory
+            .check_range(addr, 1, "read")
+            .map_err(|_| ERROR_NOACCESS)?;
+        let byte = emu.memory.read_u8(addr).map_err(|_| ERROR_NOACCESS)?;
+        if byte == 0 {
+            return Ok(crate::text_encoding::ansi_bytes_to_string_lossy(&bytes));
+        }
+        bytes.push(byte);
+    }
+    Err(206) // ERROR_FILENAME_EXCED_RANGE
+}
+
+fn read_file_path_w(emu: &Emulator, address: u32) -> VfsResult<String> {
+    let mut units = Vec::new();
+    for offset in 0..32768 {
+        let addr = address.checked_add(offset * 2).ok_or(ERROR_NOACCESS)?;
+        emu.memory
+            .check_range(addr, 2, "read")
+            .map_err(|_| ERROR_NOACCESS)?;
+        let unit = emu.memory.read_u16(addr).map_err(|_| ERROR_NOACCESS)?;
+        if unit == 0 {
+            return Ok(String::from_utf16_lossy(&units));
+        }
+        units.push(unit);
+    }
+    Err(206)
+}
+
+fn return_file_result(emu: &mut Emulator, result: VfsResult<u32>, failure: u32) {
+    match result {
+        Ok(value) => ret(emu, value),
+        Err(error) => {
+            emu.hle.last_error = error;
+            ret(emu, failure);
+        }
+    }
+}
+
+fn prepare_vfs_action(emu: &mut Emulator, result: VfsResult<VfsAction>) -> Option<u32> {
+    match result {
+        Ok(VfsAction::Pending(id)) => Some(id),
+        Ok(VfsAction::Complete) => {
+            ret(emu, 1);
+            None
+        }
+        Err(error) => {
+            emu.hle.last_error = error;
+            ret(emu, 0);
+            None
+        }
+    }
+}
+
+fn wait_vfs_mutation(request_id: u32, fail_value: u32, arg_bytes: u32) -> HleResult {
+    HleResult::Wait(HleWaitState::VfsMutation {
+        request_id,
+        fail_value,
+        arg_bytes,
+        output: VfsMutationOutput::None,
+    })
+}
+
+// Complete the ABI boundary after the byte store has acknowledged a request.
+// Recheck output pointers because another guest task may have unmapped them.
+pub(crate) fn finish_vfs_wait(
+    emu: &mut Emulator,
+    wait: HleWaitState,
+    completion: CompletedVfsRequest,
+) -> (u32, u32) {
+    let mut status = completion.status;
+    let (id, fail_value, arg_bytes, success) = match wait {
+        HleWaitState::VfsRead {
+            request_id,
+            buf,
+            read_out,
+            ret_transferred,
+            ret_item_size,
+            fail_value,
+            arg_bytes,
+        } => {
+            let count = completion.transferred;
+            if emu
+                .memory
+                .write_bytes_checked(buf, &completion.data)
+                .is_err()
+                || (read_out != 0 && emu.memory.write_u32_checked(read_out, count).is_err())
+            {
+                status = ERROR_NOACCESS;
+            }
+            let value = if ret_transferred {
+                count / ret_item_size.max(1)
+            } else {
+                1
+            };
+            // CRT fread may return complete items before an I/O error.
+            let partial =
+                ret_transferred && fail_value == 0 && count != 0 && status != ERROR_NOACCESS;
+            (request_id, fail_value, arg_bytes, (value, partial))
+        }
+        HleWaitState::VfsWrite {
+            request_id,
+            written_out,
+            minimum_written,
+            ret_transferred,
+            ret_item_size,
+            fail_value,
+            arg_bytes,
+        } => {
+            let count = completion.transferred;
+            if status == 0 && count < minimum_written {
+                status = 29; // ERROR_WRITE_FAULT: this API requires the complete string.
+            }
+            if written_out != 0 && emu.memory.write_u32_checked(written_out, count).is_err() {
+                status = ERROR_NOACCESS;
+            }
+            let value = if ret_transferred {
+                count / ret_item_size.max(1)
+            } else {
+                1
+            };
+            let partial =
+                ret_transferred && fail_value == 0 && count != 0 && status != ERROR_NOACCESS;
+            (request_id, fail_value, arg_bytes, (value, partial))
+        }
+        HleWaitState::VfsMutation {
+            request_id,
+            fail_value,
+            arg_bytes,
+            output,
+        } => {
+            if let Err(error) = finish_vfs_mutation_output(emu, output, completion.value, status) {
+                status = error;
+            }
+            if status == 0 {
+                if let Some(error) = completion.success_error {
+                    emu.hle.last_error = error;
+                }
+            }
+            let value = if output == VfsMutationOutput::LegacyZeroWrite {
+                0
+            } else {
+                completion.value
+            };
+            (request_id, fail_value, arg_bytes, (value, false))
+        }
+        _ => panic!("VFS completion without a VFS wait"),
+    };
+    assert_eq!(id, completion.id, "VFS wait/completion request mismatch");
+    if status != 0 {
+        emu.hle.last_error = status;
+    }
+    if let Some(idle) = completion.idle {
+        emu.notify_kernel_object(&idle).hle();
+    }
+    (
+        if status == 0 || success.1 {
+            success.0
+        } else {
+            fail_value
+        },
+        arg_bytes,
+    )
+}
+
+// Synchronous operations sharing one file object serialize its seek position.
+// The guest API frame stays intact until the preceding async operation commits.
+fn wait_for_file_idle(emu: &mut Emulator, handle: u32) -> Option<HleResult> {
+    let idle = match emu.hle.handle_mut(handle) {
+        Some(Handle::File(file)) => file.idle.clone(),
+        _ => return None,
+    };
+    if matches!(idle.borrow().kind, ObjectKind::Event { signaled: false, .. }) {
+        Some(HleResult::Wait(emu.register_kernel_retry(idle)))
+    } else { None }
+}
+
+fn finish_vfs_mutation_output(
+    emu: &mut Emulator,
+    output: VfsMutationOutput,
+    handle: u32,
+    error: u32,
+) -> VfsResult<()> {
+    match output {
+        VfsMutationOutput::None | VfsMutationOutput::LegacyZeroWrite => Ok(()),
+        VfsMutationOutput::LegacyOpen { info } => {
+            if info == 0 {
+                return Ok(());
+            }
+            emu.memory
+                .write_bytes_checked(info + 2, &(error as u16).to_le_bytes())
+                .map_err(|_| ERROR_NOACCESS)
+        }
+        VfsMutationOutput::MmioOpen { info } => {
+            if info == 0 {
+                return Ok(());
+            }
+            if error != 0 {
+                return emu
+                    .memory
+                    .write_u32_checked(info + 8, 259)
+                    .map_err(|_| ERROR_NOACCESS);
+            }
+            emu.memory
+                .check_range(info, 72, "write")
+                .map_err(|_| ERROR_NOACCESS)?;
+            mmio_write_open_info(emu, info, handle, 0);
+            Ok(())
+        }
+    }
+}
+
+fn finish_file_open(
+    emu: &mut Emulator,
+    opened: FileOpen,
+    failure: u32,
+    arg_bytes: u32,
+    output: VfsMutationOutput,
+) -> HleResult {
+    let (value, status) = match opened {
+        FileOpen::Pending(request_id) => {
+            return HleResult::Wait(HleWaitState::VfsMutation {
+                request_id,
+                fail_value: failure,
+                arg_bytes,
+                output,
+            })
+        }
+        FileOpen::Opened(handle) => (handle, 0),
+        FileOpen::Failed(error) => (failure, error),
+    };
+    let result = finish_vfs_mutation_output(emu, output, value, status).and_then(|()| {
+        if status == 0 {
+            Ok(value)
+        } else {
+            Err(status)
+        }
+    });
+    return_file_result(emu, result, failure);
+    HleResult::Retn(arg_bytes)
+}
+
+fn write_path_buffer(
+    emu: &mut Emulator,
+    bytes: &[u8],
+    unit_size: usize,
+    capacity: u32,
+    out: u32,
+    file_part: u32,
+    name_offset: Option<usize>,
+) -> VfsResult<u32> {
+    let required = bytes.len() / unit_size;
+    if (capacity as usize) < required {
+        return Ok(required as u32);
+    }
+    emu.memory
+        .check_range(out, bytes.len(), "write")
+        .map_err(|_| ERROR_NOACCESS)?;
+    if file_part != 0 {
+        emu.memory
+            .check_range(file_part, 4, "write")
+            .map_err(|_| ERROR_NOACCESS)?;
+    }
+    emu.memory
+        .write_bytes_checked(out, bytes)
+        .map_err(|_| ERROR_NOACCESS)?;
+    if file_part != 0 {
+        let pointer = name_offset.map_or(0, |offset| out + offset as u32);
+        emu.memory
+            .write_u32_checked(file_part, pointer)
+            .map_err(|_| ERROR_NOACCESS)?;
+    }
+    Ok(required.saturating_sub(1) as u32)
+}
+
+fn write_path_a(
+    emu: &mut Emulator,
+    text: &str,
+    capacity: u32,
+    out: u32,
+    file_part: u32,
+) -> VfsResult<u32> {
+    let mut bytes = crate::text_encoding::string_to_ansi_bytes_lossy(text);
+    let offset = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\\')
+        .map(|i| i + 1)
+        .filter(|i| *i < bytes.len());
+    bytes.push(0);
+    write_path_buffer(emu, &bytes, 1, capacity, out, file_part, offset)
+}
+
+fn write_path_w(
+    emu: &mut Emulator,
+    text: &str,
+    capacity: u32,
+    out: u32,
+    file_part: u32,
+) -> VfsResult<u32> {
+    let units: Vec<_> = text.encode_utf16().collect();
+    let offset = units
+        .iter()
+        .rposition(|unit| *unit == b'\\' as u16)
+        .map(|i| i + 1)
+        .filter(|i| *i < units.len())
+        .map(|i| i * 2);
+    let bytes: Vec<_> = units
+        .into_iter()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    write_path_buffer(emu, &bytes, 2, capacity, out, file_part, offset)
+}
+
+fn full_path_text(hle: &Hle, raw: &str) -> VfsResult<String> {
+    hle.vfs.validate_path(raw)?;
+    let mut full = hle.full_guest_path(raw);
+    if raw.ends_with(['\\', '/']) && !full.ends_with('\\') {
+        full.push('\\');
+    }
+    Ok(full)
+}
+
 // BOOL AreFileApisANSI(void)
 // Report ANSI file APIs; OEM mode is not distinguished by the HLE path layer.
 fn hle_are_file_apis_ansi(emu: &mut Emulator, _: &HleEntry) -> HleResult {
@@ -27,20 +353,30 @@ fn hle_set_file_apis_to_oem(_: &mut Emulator, _: &HleEntry) -> HleResult {
 // Translate the guest path and open a host file handle.
 fn hle_create_file_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let name = arg(emu, 0);
-    let raw_name = emu.memory.cstr_lossy(name, 1024).unwrap_or_default();
+    let raw_name = read_file_path_a(emu, name);
     let access = arg(emu, 1);
     let creation = arg(emu, 4);
-    create_file_impl(emu, "CreateFileA", &raw_name, access, creation)
+    create_file_impl(emu, "CreateFileA", raw_name, access, creation)
 }
 
 fn create_file_impl(
     emu: &mut Emulator,
     api_name: &str,
-    raw_name: &str,
+    raw_name: VfsResult<String>,
     access: u32,
     creation: u32,
 ) -> HleResult {
-    match emu.hle.open_file_handle(raw_name, access, creation) {
+    let raw_name = match raw_name {
+        Ok(raw) => raw,
+        Err(error) => {
+            return_file_result(emu, Err(error), INVALID_HANDLE_VALUE);
+            return HleResult::Retn(28);
+        }
+    };
+    match emu
+        .hle
+        .open_file_handle_with_flags(&raw_name, access, creation, arg(emu, 5))
+    {
         FileOpen::Opened(h) => {
             trace_fs!(
                 "{api_name} name={raw_name:?} access={access:08x} create={creation} -> handle={h:08x}"
@@ -57,30 +393,54 @@ fn create_file_impl(
             );
             ret(emu, INVALID_HANDLE_VALUE);
         }
+        FileOpen::Pending(id) => return wait_vfs_mutation(id, INVALID_HANDLE_VALUE, 28),
     }
     HleResult::Retn(28)
 }
 
 // BOOL ReadFile(HANDLE h, void *buf, DWORD len, DWORD *read, void *overlapped)
-// Read host file bytes into guest memory and report the byte count.
+// Validate outputs before reading and resume async reads with actual byte counts.
 fn hle_read_file(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    if let Some(wait) = wait_for_file_idle(emu, arg(emu, 0)) { return wait; }
     let h = arg(emu, 0);
     let buf = arg(emu, 1);
     let len = arg(emu, 2) as usize;
     let read_out = arg(emu, 3);
-    let mut tmp = vec![0; len];
+    let prepared = (|| -> VfsResult<Vec<u8>> {
+        if read_out != 0 {
+            emu.memory
+                .write_u32_checked(read_out, 0)
+                .map_err(|_| ERROR_NOACCESS)?;
+        }
+        if arg(emu, 4) != 0 {
+            return Err(50);
+        }
+        emu.memory
+            .check_range(buf, len, "write")
+            .map_err(|_| ERROR_NOACCESS)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).map_err(|_| 8u32)?;
+        bytes.resize(len, 0);
+        Ok(bytes)
+    })();
+    let mut bytes = match prepared {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return_file_result(emu, Err(error), 0);
+            return HleResult::Retn(20);
+        }
+    };
     let read = match emu.hle.handle_mut(h) {
-        Some(Handle::File(file)) => match file.read(&mut tmp) {
-            FileReadResult::Ready(result) => result.map_err(Error::Io).hle(),
+        Some(Handle::File(file)) => match file.read(&mut bytes) {
+            FileReadResult::Ready(result) => {
+                result.map_err(|error| vfs_io_error(&error, Path::new(&file.key)))
+            }
             FileReadResult::Pending { key, offset, len } => {
                 if len == 0 {
-                    if read_out != 0 {
-                        emu.memory.write_u32(read_out, 0).hle();
-                    }
                     ret(emu, 1);
                     return HleResult::Retn(20);
                 }
-                let request_id = emu.hle.begin_vfs_read(&key, offset, len);
+                let request_id = emu.hle.begin_vfs_read(h, &key, offset, len);
                 return HleResult::Wait(HleWaitState::VfsRead {
                     request_id,
                     buf,
@@ -92,59 +452,62 @@ fn hle_read_file(emu: &mut Emulator, _: &HleEntry) -> HleResult {
                 });
             }
         },
-        _ => {
-            emu.hle.last_error = 6;
-            ret(emu, 0);
-            return HleResult::Retn(20);
-        }
+        _ => Err(6),
     };
-    if emu.memory.write_bytes_checked(buf, &tmp[..read]).is_err() {
-        emu.hle.last_error = ERROR_NOACCESS;
-        ret(emu, 0);
-        return HleResult::Retn(20);
-    }
-    if read_out != 0 && emu.memory.write_u32_checked(read_out, read as u32).is_err() {
-        emu.hle.last_error = ERROR_NOACCESS;
-        ret(emu, 0);
-        return HleResult::Retn(20);
-    }
-    ret(emu, 1);
+    let result = read.and_then(|count| {
+        emu.memory
+            .write_bytes_checked(buf, &bytes[..count])
+            .map_err(|_| ERROR_NOACCESS)?;
+        if read_out != 0 {
+            emu.memory
+                .write_u32_checked(read_out, count as u32)
+                .map_err(|_| ERROR_NOACCESS)?;
+        }
+        Ok(1)
+    });
+    return_file_result(emu, result, 0);
     HleResult::Retn(20)
 }
 
 // BOOL WriteFile(HANDLE h, const void *buf, DWORD len, DWORD *written, void *overlapped)
-// Write guest bytes to a host file or accept writes to fake handles.
+// Validate inputs and counts before writing; reject invalid or read-only handles.
 fn hle_write_file(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    if let Some(wait) = wait_for_file_idle(emu, arg(emu, 0)) { return wait; }
     let h = arg(emu, 0);
     let buf = arg(emu, 1);
     let len = arg(emu, 2) as usize;
     let written_out = arg(emu, 3);
-    let data = match emu.memory.read_bytes_checked(buf, len) {
+    let prepared = (|| -> VfsResult<Vec<u8>> {
+        if written_out != 0 {
+            emu.memory
+                .write_u32_checked(written_out, 0)
+                .map_err(|_| ERROR_NOACCESS)?;
+        }
+        if arg(emu, 4) != 0 {
+            return Err(50);
+        }
+        emu.memory
+            .read_bytes_checked(buf, len)
+            .map_err(|_| ERROR_NOACCESS)
+    })();
+    let data = match prepared {
         Ok(data) => data,
-        Err(_) => {
-            emu.hle.last_error = ERROR_NOACCESS;
-            ret(emu, 0);
+        Err(error) => {
+            return_file_result(emu, Err(error), 0);
             return HleResult::Retn(20);
         }
     };
     let written = match emu.hle.handle_mut(h) {
         Some(Handle::File(file)) => match file.write(data) {
-            FileWriteResult::Ready(Ok(written)) => written,
-            FileWriteResult::Ready(Err(err)) => {
-                emu.hle.last_error = if err.kind() == std::io::ErrorKind::PermissionDenied {
-                    5
-                } else {
-                    6
-                };
-                ret(emu, 0);
-                return HleResult::Retn(20);
+            FileWriteResult::Ready(result) => {
+                result.map_err(|error| vfs_io_error(&error, Path::new(&file.key)))
             }
             FileWriteResult::Pending { key, offset, data } => {
-                emu.hle.note_async_vfs_write(&key, offset, data.len());
-                let request_id = emu.hle.begin_vfs_write(&key, offset, data);
+                let request_id = emu.hle.begin_vfs_write(h, &key, offset, data);
                 return HleResult::Wait(HleWaitState::VfsWrite {
                     request_id,
                     written_out,
+                    minimum_written: 0,
                     ret_transferred: false,
                     ret_item_size: 1,
                     fail_value: 0,
@@ -152,14 +515,27 @@ fn hle_write_file(emu: &mut Emulator, _: &HleEntry) -> HleResult {
                 });
             }
         },
-        _ => len,
+        // GetStdHandle currently returns this shared console handle.
+        _ if h == 1 => {
+            emu.hle
+                .crt_output
+                .push_str(&crate::text_encoding::ansi_bytes_to_string_lossy(&data));
+            Ok(data.len())
+        }
+        _ => Err(6),
     };
-    if written_out != 0 && emu.memory.write_u32_checked(written_out, written as u32).is_err() {
-        emu.hle.last_error = ERROR_NOACCESS;
-        ret(emu, 0);
-        return HleResult::Retn(20);
-    }
-    ret(emu, 1);
+    let result = written.and_then(|count| {
+        if count != 0 {
+            emu.hle.note_file_write(h);
+        }
+        if written_out != 0 {
+            emu.memory
+                .write_u32_checked(written_out, count as u32)
+                .map_err(|_| ERROR_NOACCESS)?;
+        }
+        Ok(1)
+    });
+    return_file_result(emu, result, 0);
     HleResult::Retn(20)
 }
 
@@ -190,31 +566,44 @@ fn hle_read_console_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // BOOL CloseHandle(HANDLE h)
-// Close a fake HLE handle slot if it exists.
+// Release one handle reference without stopping the underlying guest thread.
 fn hle_close_handle(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let h = arg(emu, 0);
-    let closed = emu.hle.close_handle(h) as u32;
-    ret(emu, closed);
+    let handle = arg(emu, 0);
+    let result = if emu.hle.close_handle(handle) {
+        Ok(1)
+    } else {
+        Err(6)
+    };
+    return_file_result(emu, result, 0);
     HleResult::Retn(4)
 }
 
 // DWORD GetFileSize(HANDLE h, DWORD *high)
 // Return the host file length without changing the file position.
 fn hle_get_file_size(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let h = arg(emu, 0);
+    let handle = arg(emu, 0);
     let high = arg(emu, 1);
-    let pos_and_len = match emu.hle.handle_mut(h) {
-        Some(Handle::File(file)) => Some((file.pos, file.size())),
-        _ => None,
-    };
-    if let Some((_, len)) = pos_and_len {
+    let result = (|| -> VfsResult<u32> {
         if high != 0 {
-            emu.memory.write_u32(high, (len >> 32) as u32).hle();
+            emu.memory
+                .check_range(high, 4, "write")
+                .map_err(|_| ERROR_NOACCESS)?;
         }
-        ret(emu, len as u32);
-    } else {
-        ret(emu, INVALID_HANDLE_VALUE);
-    }
+        let size = match emu.hle.handle_mut(handle) {
+            Some(Handle::File(file)) => file.size(),
+            _ => return Err(6),
+        };
+        if high != 0 {
+            emu.memory
+                .write_u32_checked(high, (size >> 32) as u32)
+                .map_err(|_| ERROR_NOACCESS)?;
+        }
+        if size as u32 == u32::MAX {
+            emu.hle.last_error = 0;
+        }
+        Ok(size as u32)
+    })();
+    return_file_result(emu, result, INVALID_HANDLE_VALUE);
     HleResult::Retn(8)
 }
 
@@ -230,87 +619,100 @@ fn hle_get_file_type(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     HleResult::Retn(4)
 }
 
+fn seek_file_position(hle: &mut Hle, handle: u32, distance: i64, method: u32) -> VfsResult<u64> {
+    let Some(Handle::File(file)) = hle.handle_mut(handle) else {
+        return Err(6);
+    };
+    file_seek_target(file.current_pos(), file.size(), distance, method)?;
+    file.seek(distance, method)
+        .map_err(|error| vfs_io_error(&error, Path::new(&file.key)))
+}
+
 // DWORD SetFilePointer(HANDLE h, LONG dist, LONG *high, DWORD method)
-// Seek a host file and return the low 32 bits of the new offset.
+// Seek with checked input/output and preserve position on invalid distances.
 fn hle_set_file_pointer(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let h = arg(emu, 0);
-    let low = arg(emu, 1);
+    if let Some(wait) = wait_for_file_idle(emu, arg(emu, 0)) { return wait; }
     let high_ptr = arg(emu, 2);
-    let method = arg(emu, 3);
-    let high = if high_ptr != 0 {
-        Some(emu.memory.read_u32(high_ptr).hle())
-    } else {
-        None
-    };
-    let dist = set_file_pointer_distance(low, high);
-    let pos = match emu.hle.handle_mut(h) {
-        Some(Handle::File(file)) => file.seek(dist, method).map_err(Error::Io).hle(),
-        _ => {
-            ret(emu, INVALID_HANDLE_VALUE);
-            return HleResult::Retn(16);
+    let result = (|| -> VfsResult<u32> {
+        let high = if high_ptr != 0 {
+            emu.memory
+                .check_range(high_ptr, 4, "write")
+                .map_err(|_| ERROR_NOACCESS)?;
+            Some(
+                emu.memory
+                    .checked_read_u32(high_ptr)
+                    .map_err(|_| ERROR_NOACCESS)?,
+            )
+        } else {
+            None
+        };
+        let distance = set_file_pointer_distance(arg(emu, 1), high);
+        let handle = arg(emu, 0);
+        let method = arg(emu, 3);
+        let pos = seek_file_position(&mut emu.hle, handle, distance, method)?;
+        if high_ptr != 0 {
+            emu.memory
+                .write_u32_checked(high_ptr, (pos >> 32) as u32)
+                .map_err(|_| ERROR_NOACCESS)?;
         }
-    };
-    if high_ptr != 0 {
-        emu.memory.write_u32(high_ptr, (pos >> 32) as u32).hle();
-    }
-    ret(emu, pos as u32);
+        if pos as u32 == u32::MAX {
+            emu.hle.last_error = 0;
+        }
+        Ok(pos as u32)
+    })();
+    return_file_result(emu, result, INVALID_HANDLE_VALUE);
     HleResult::Retn(16)
 }
 
 fn set_file_pointer_distance(low: u32, high: Option<u32>) -> i64 {
     match high {
-        // With lpDistanceToMoveHigh, Win32 treats the pair as a signed 64-bit offset.
         Some(high) => ((high as i32 as i64) << 32) | low as i64,
-        // Without it, the low parameter is a signed 32-bit LONG.
         None => low as i32 as i64,
     }
 }
 
 // BOOL SetFilePointerEx(HANDLE h, LARGE_INTEGER dist, LARGE_INTEGER *new_pos, DWORD method)
-// Seek a host or virtual file and optionally report the new 64-bit offset.
+// Decode the by-value 64-bit distance and clean all five i386 argument words.
 fn hle_set_file_pointer_ex(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let h = arg(emu, 0);
-    let dist = arg(emu, 1) as i32 as i64;
-    let new_pos = arg(emu, 2);
-    let method = arg(emu, 3);
-    let pos = match emu.hle.handle_mut(h) {
-        Some(Handle::File(file)) => file.seek(dist, method).map_err(Error::Io).hle(),
-        _ => {
-            emu.hle.last_error = 6;
-            ret(emu, 0);
-            return HleResult::Retn(16);
+    if let Some(wait) = wait_for_file_idle(emu, arg(emu, 0)) { return wait; }
+    let handle = arg(emu, 0);
+    let distance = set_file_pointer_distance(arg(emu, 1), Some(arg(emu, 2)));
+    let out = arg(emu, 3);
+    let method = arg(emu, 4);
+    let result = (|| -> VfsResult<u32> {
+        if out != 0 {
+            emu.memory
+                .check_range(out, 8, "write")
+                .map_err(|_| ERROR_NOACCESS)?;
         }
-    };
-    if new_pos != 0 {
-        emu.memory.write_u32(new_pos, pos as u32).hle();
-        emu.memory.write_u32(new_pos + 4, (pos >> 32) as u32).hle();
-    }
-    ret(emu, 1);
-    HleResult::Retn(16)
+        let pos = seek_file_position(&mut emu.hle, handle, distance, method)?;
+        if out != 0 {
+            emu.memory
+                .write_bytes_checked(out, &pos.to_le_bytes())
+                .map_err(|_| ERROR_NOACCESS)?;
+        }
+        Ok(1)
+    })();
+    return_file_result(emu, result, 0);
+    HleResult::Retn(20)
 }
 
 // BOOL SetEndOfFile(HANDLE h)
 // Truncate or extend the current file at its current seek position.
 fn hle_set_end_of_file(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    if let Some(wait) = wait_for_file_idle(emu, arg(emu, 0)) { return wait; }
     let h = arg(emu, 0);
-    let ok = match emu.hle.handle_mut(h) {
-        Some(Handle::File(file)) if file.writable => {
-            file.set_end().map_err(Error::Io).hle();
-            true
-        }
-        Some(Handle::File(_)) => false,
-        _ => false,
-    };
-    if !ok {
-        emu.hle.last_error = 6;
+    let result = emu.hle.set_file_end(h);
+    if let Some(id) = prepare_vfs_action(emu, result) {
+        return wait_vfs_mutation(id, 0, 4);
     }
-    ret(emu, ok as u32);
     HleResult::Retn(4)
 }
 
 // BOOL FlushFileBuffers(HANDLE h)
 // Flush host file buffers for real file handles.
 fn hle_flush_file_buffers(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    if let Some(wait) = wait_for_file_idle(emu, arg(emu, 0)) { return wait; }
     let h = arg(emu, 0);
     if let Some(Handle::File(file)) = emu.hle.handle_mut(h) {
         if let FileBackend::Host(host) = &mut file.backend {
@@ -345,76 +747,111 @@ fn hle_device_io_control(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // HFILE _lopen(LPCSTR path, int mode)
-// Open a guest path through the mounted filesystem and return an HFILE handle.
+// Open an existing guest file with legacy read/write access flags.
 fn hle_lopen(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let raw = emu.memory.cstr_lossy(arg(emu, 0), 1024).hle();
-    let mode = arg(emu, 1) & 0x3;
-    let access = match mode {
+    let access = match arg(emu, 1) & 3 {
         1 => 0x4000_0000,
         2 => 0xc000_0000,
         _ => 0x8000_0000,
     };
-    let h = open_compat_file(emu, &raw, access, 3);
-    ret(emu, h);
-    HleResult::Retn(8)
+    let opened = match read_file_path_a(emu, arg(emu, 0)) {
+        Ok(raw) => emu.hle.open_file_handle(&raw, access, 3),
+        Err(error) => FileOpen::Failed(error),
+    };
+    finish_file_open(
+        emu,
+        opened,
+        INVALID_HANDLE_VALUE,
+        8,
+        VfsMutationOutput::None,
+    )
 }
 
 // HFILE _lcreat(LPCSTR path, int attrs)
-// Create or truncate a guest path and return an HFILE handle.
+// Create or truncate a guest file, waiting for async storage confirmation.
 fn hle_lcreat(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let raw = emu.memory.cstr_lossy(arg(emu, 0), 1024).hle();
-    let h = open_compat_file(emu, &raw, 0x4000_0000, 2);
-    ret(emu, h);
-    HleResult::Retn(8)
+    let attrs = arg(emu, 1);
+    let opened = match read_file_path_a(emu, arg(emu, 0)) {
+        Ok(raw) => emu
+            .hle
+            .open_file_handle_with_flags(&raw, 0xc000_0000, 2, attrs),
+        Err(error) => FileOpen::Failed(error),
+    };
+    finish_file_open(
+        emu,
+        opened,
+        INVALID_HANDLE_VALUE,
+        8,
+        VfsMutationOutput::None,
+    )
 }
 
 // HFILE OpenFile(LPCSTR path, OFSTRUCT *info, UINT style)
-// Open or create a legacy compatibility file and fill minimal OFSTRUCT metadata.
+// Open a legacy file and fill OFSTRUCT only through checked guest outputs.
 fn hle_open_file(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    const OF_WRITE: u32 = 0x0001;
-    const OF_READWRITE: u32 = 0x0002;
-    const OF_CREATE: u32 = 0x1000;
-
-    let raw = emu.memory.cstr_lossy(arg(emu, 0), 1024).hle();
     let info = arg(emu, 1);
     let style = arg(emu, 2);
-    let access = match style & 0x0003 {
-        OF_WRITE => 0x4000_0000,
-        OF_READWRITE => 0xc000_0000,
-        _ => 0x8000_0000,
-    };
-    let creation = if (style & OF_CREATE) != 0 { 2 } else { 3 };
-    let h = open_compat_file(emu, &raw, access, creation);
-    if info != 0 {
-        emu.memory.write_u8(info, 136).hle();
-        emu.memory.write_u8(info + 1, 1).hle();
-        emu.memory
-            .write_u16(info + 2, if h == INVALID_HANDLE_VALUE { 2 } else { 0 })
-            .hle();
-        emu.memory.write_u16(info + 4, 0).hle();
-        emu.memory.write_u16(info + 6, 0).hle();
-        emu.memory.write_cstr(info + 8, &raw, 128).hle();
-    }
-    ret(emu, h);
-    HleResult::Retn(12)
+    let opened = (|| -> VfsResult<FileOpen> {
+        let raw = read_file_path_a(emu, arg(emu, 0))?;
+        if info != 0 {
+            let mut bytes = [0u8; 136];
+            bytes[0] = 136;
+            bytes[1] = 1;
+            let path = crate::text_encoding::string_to_ansi_bytes_lossy(&raw);
+            let len = path.len().min(127);
+            bytes[8..8 + len].copy_from_slice(&path[..len]);
+            emu.memory
+                .write_bytes_checked(info, &bytes)
+                .map_err(|_| ERROR_NOACCESS)?;
+        }
+        let access = if style & 0x1000 != 0 {
+            0xc000_0000
+        } else {
+            match style & 3 {
+                1 => 0x4000_0000,
+                2 => 0xc000_0000,
+                _ => 0x8000_0000,
+            }
+        };
+        let creation = if style & 0x1000 != 0 { 2 } else { 3 };
+        Ok(emu.hle.open_file_handle(&raw, access, creation))
+    })();
+    let opened = opened.unwrap_or_else(FileOpen::Failed);
+    finish_file_open(
+        emu,
+        opened,
+        INVALID_HANDLE_VALUE,
+        12,
+        VfsMutationOutput::LegacyOpen { info },
+    )
 }
 
 // UINT _lread(HFILE h, void *buf, UINT len)
 // Read bytes from a compatibility file handle into guest memory.
 fn hle_lread(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    if let Some(wait) = wait_for_file_idle(emu, arg(emu, 0)) { return wait; }
     let h = arg(emu, 0);
     let buf = arg(emu, 1);
     let len = arg(emu, 2) as usize;
+    if emu.memory.check_range(buf, len, "write").is_err() {
+        return_file_result(emu, Err(ERROR_NOACCESS), INVALID_HANDLE_VALUE);
+        return HleResult::Retn(12);
+    }
     let mut tmp = vec![0; len];
     let read = match emu.hle.handle_mut(h) {
         Some(Handle::File(file)) => match file.read(&mut tmp) {
-            FileReadResult::Ready(result) => result.map_err(Error::Io).hle(),
+            FileReadResult::Ready(Ok(count)) => count,
+            FileReadResult::Ready(Err(error)) => {
+                let error = vfs_io_error(&error, Path::new(&file.key));
+                return_file_result(emu, Err(error), INVALID_HANDLE_VALUE);
+                return HleResult::Retn(12);
+            }
             FileReadResult::Pending { key, offset, len } => {
                 if len == 0 {
                     ret(emu, 0);
                     return HleResult::Retn(12);
                 }
-                let request_id = emu.hle.begin_vfs_read(&key, offset, len);
+                let request_id = emu.hle.begin_vfs_read(h, &key, offset, len);
                 return HleResult::Wait(HleWaitState::VfsRead {
                     request_id,
                     buf,
@@ -432,18 +869,41 @@ fn hle_lread(emu: &mut Emulator, _: &HleEntry) -> HleResult {
             return HleResult::Retn(12);
         }
     };
-    emu.memory.write_bytes(buf, &tmp[..read]).hle();
+    emu.memory.write_bytes_checked(buf, &tmp[..read]).hle();
     ret(emu, read as u32);
     HleResult::Retn(12)
 }
 
 // UINT _lwrite(HFILE h, const void *buf, UINT len)
-// Write bytes from guest memory to a compatibility file handle.
+// Write bytes, or truncate at the current position for a zero-length write.
 fn hle_lwrite(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    if let Some(wait) = wait_for_file_idle(emu, arg(emu, 0)) { return wait; }
     let h = arg(emu, 0);
     let buf = arg(emu, 1);
     let len = arg(emu, 2) as usize;
-    let data = emu.memory.read_bytes(buf, len).hle();
+    if len == 0 {
+        let result = match emu.hle.set_file_end(h) {
+            Ok(VfsAction::Complete) => Ok(0),
+            Ok(VfsAction::Pending(request_id)) => {
+                return HleResult::Wait(HleWaitState::VfsMutation {
+                    request_id,
+                    fail_value: INVALID_HANDLE_VALUE,
+                    arg_bytes: 12,
+                    output: VfsMutationOutput::LegacyZeroWrite,
+                });
+            }
+            Err(error) => Err(error),
+        };
+        return_file_result(emu, result, INVALID_HANDLE_VALUE);
+        return HleResult::Retn(12);
+    }
+    let data = match emu.memory.read_bytes_checked(buf, len) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return_file_result(emu, Err(ERROR_NOACCESS), INVALID_HANDLE_VALUE);
+            return HleResult::Retn(12);
+        }
+    };
     let written = match emu.hle.handle_mut(h) {
         Some(Handle::File(file)) => match file.write(data) {
             FileWriteResult::Ready(Ok(written)) => written,
@@ -457,11 +917,11 @@ fn hle_lwrite(emu: &mut Emulator, _: &HleEntry) -> HleResult {
                 return HleResult::Retn(12);
             }
             FileWriteResult::Pending { key, offset, data } => {
-                emu.hle.note_async_vfs_write(&key, offset, data.len());
-                let request_id = emu.hle.begin_vfs_write(&key, offset, data);
+                let request_id = emu.hle.begin_vfs_write(h, &key, offset, data);
                 return HleResult::Wait(HleWaitState::VfsWrite {
                     request_id,
                     written_out: 0,
+                    minimum_written: 0,
                     ret_transferred: true,
                     ret_item_size: 1,
                     fail_value: u32::MAX,
@@ -469,8 +929,14 @@ fn hle_lwrite(emu: &mut Emulator, _: &HleEntry) -> HleResult {
                 });
             }
         },
-        _ => len,
+        _ => {
+            return_file_result(emu, Err(6), INVALID_HANDLE_VALUE);
+            return HleResult::Retn(12);
+        }
     };
+    if written != 0 {
+        emu.hle.note_file_write(h);
+    }
     ret(emu, written as u32);
     HleResult::Retn(12)
 }
@@ -478,14 +944,12 @@ fn hle_lwrite(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 // LONG _llseek(HFILE h, LONG offset, int origin)
 // Seek a compatibility file handle and return the low 32-bit position.
 fn hle_llseek(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    if let Some(wait) = wait_for_file_idle(emu, arg(emu, 0)) { return wait; }
     let h = arg(emu, 0);
     let offset = arg(emu, 1) as i32 as i64;
     let origin = arg(emu, 2);
-    let pos = match emu.hle.handle_mut(h) {
-        Some(Handle::File(file)) => file.seek(offset, origin).map_err(Error::Io).hle() as u32,
-        _ => INVALID_HANDLE_VALUE,
-    };
-    ret(emu, pos);
+    let result = seek_file_position(&mut emu.hle, h, offset, origin).map(|pos| pos as u32);
+    return_file_result(emu, result, INVALID_HANDLE_VALUE);
     HleResult::Retn(12)
 }
 
@@ -534,214 +998,256 @@ fn hle_get_logical_drive_strings_a(emu: &mut Emulator, _: &HleEntry) -> HleResul
 }
 
 // BOOL DeleteFileA(LPCSTR name)
-// Translate and remove a host file, returning Win32-style success.
+// Decode ANSI text and remove a file after the storage operation succeeds.
 fn hle_delete_file_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let raw = emu.memory.cstr_lossy(arg(emu, 0), 1024).hle();
-    let deleted = delete_file_impl(&mut emu.hle, &raw) as u32;
-    ret(emu, deleted);
+    let result = read_file_path_a(emu, arg(emu, 0)).and_then(|raw| emu.hle.delete_file_path(&raw));
+    if let Some(id) = prepare_vfs_action(emu, result) {
+        return wait_vfs_mutation(id, 0, 4);
+    }
     HleResult::Retn(4)
 }
 
 // BOOL DeleteFileW(LPCWSTR name)
-// Translate and remove a host or virtual file from a wide guest path.
+// Decode UTF-16 text and remove a file after the storage operation succeeds.
 fn hle_delete_file_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let raw = emu.memory.utf16z_lossy(arg(emu, 0), 1024).unwrap_or_default();
-    let deleted = delete_file_impl(&mut emu.hle, &raw) as u32;
-    ret(emu, deleted);
+    let result = read_file_path_w(emu, arg(emu, 0)).and_then(|raw| emu.hle.delete_file_path(&raw));
+    if let Some(id) = prepare_vfs_action(emu, result) {
+        return wait_vfs_mutation(id, 0, 4);
+    }
     HleResult::Retn(4)
 }
 
-fn delete_file_impl(hle: &mut Hle, raw: &str) -> bool {
-    hle.delete_file_path(raw)
+fn move_file_paths(
+    hle: &mut Hle,
+    source: VfsResult<String>,
+    target: VfsResult<Option<String>>,
+    flags: u32,
+) -> VfsResult<VfsAction> {
+    hle.rename_file_path(&source?, target?.as_deref(), flags)
 }
 
 // BOOL MoveFileA(LPCSTR old, LPCSTR new)
-// Translate paths and rename a host file.
+// Rename an ANSI file path through shared collision and storage policy.
 fn hle_move_file_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let raw_from = emu.memory.cstr_lossy(arg(emu, 0), 1024).hle();
-    let raw_to = emu.memory.cstr_lossy(arg(emu, 1), 1024).hle();
-    let moved = move_file_impl(&mut emu.hle, &raw_from, Some(&raw_to), 0);
-    ret(emu, moved as u32);
+    let source = read_file_path_a(emu, arg(emu, 0));
+    let target = read_file_path_a(emu, arg(emu, 1)).map(Some);
+    let result = move_file_paths(&mut emu.hle, source, target, 0);
+    if let Some(id) = prepare_vfs_action(emu, result) {
+        return wait_vfs_mutation(id, 0, 8);
+    }
+    HleResult::Retn(8)
+}
+
+// BOOL MoveFileW(LPCWSTR old, LPCWSTR new)
+// Rename a UTF-16 file path through shared collision and storage policy.
+fn hle_move_file_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let source = read_file_path_w(emu, arg(emu, 0));
+    let target = read_file_path_w(emu, arg(emu, 1)).map(Some);
+    let result = move_file_paths(&mut emu.hle, source, target, 0);
+    if let Some(id) = prepare_vfs_action(emu, result) {
+        return wait_vfs_mutation(id, 0, 8);
+    }
     HleResult::Retn(8)
 }
 
 // BOOL MoveFileExA(LPCSTR old, LPCSTR new, DWORD flags)
-// Translate paths and rename/delete host files with replace-existing support.
+// Rename or replace a file, rejecting unsupported delayed operations.
 fn hle_move_file_ex_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let raw_from = emu.memory.cstr_lossy(arg(emu, 0), 1024).hle();
-    let new_addr = arg(emu, 1);
+    let source = read_file_path_a(emu, arg(emu, 0));
+    let target = if arg(emu, 1) == 0 {
+        Ok(None)
+    } else {
+        read_file_path_a(emu, arg(emu, 1)).map(Some)
+    };
     let flags = arg(emu, 2);
-    if new_addr == 0 {
-        let moved = move_file_impl(&mut emu.hle, &raw_from, None, flags);
-        ret(emu, moved as u32);
-        return HleResult::Retn(12);
+    let result = move_file_paths(&mut emu.hle, source, target, flags);
+    if let Some(id) = prepare_vfs_action(emu, result) {
+        return wait_vfs_mutation(id, 0, 12);
     }
-    let raw_to = emu.memory.cstr_lossy(new_addr, 1024).hle();
-    let moved = move_file_impl(&mut emu.hle, &raw_from, Some(&raw_to), flags);
-    ret(emu, moved as u32);
     HleResult::Retn(12)
 }
 
-fn move_file_impl(hle: &mut Hle, raw_from: &str, raw_to: Option<&str>, flags: u32) -> bool {
-    hle.move_file_path(raw_from, raw_to, flags)
+// BOOL MoveFileExW(LPCWSTR old, LPCWSTR new, DWORD flags)
+// Apply the same rename/replace policy to owned UTF-16 input text.
+fn hle_move_file_ex_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let source = read_file_path_w(emu, arg(emu, 0));
+    let target = if arg(emu, 1) == 0 {
+        Ok(None)
+    } else {
+        read_file_path_w(emu, arg(emu, 1)).map(Some)
+    };
+    let flags = arg(emu, 2);
+    let result = move_file_paths(&mut emu.hle, source, target, flags);
+    if let Some(id) = prepare_vfs_action(emu, result) {
+        return wait_vfs_mutation(id, 0, 12);
+    }
+    HleResult::Retn(12)
 }
 
 // BOOL CreateDirectoryA(LPCSTR path, LPSECURITY_ATTRIBUTES attrs)
-// Create a translated host directory under the mounted filesystem.
+// Decode ANSI text and create one directory through the shared VFS policy.
 fn hle_create_directory_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let raw = emu.memory.cstr_lossy(arg(emu, 0), 1024).hle();
-    if emu.hle.virtual_fs_enabled() {
-        ret(emu, 1);
-        return HleResult::Retn(8);
+    let result =
+        read_file_path_a(emu, arg(emu, 0)).and_then(|raw| emu.hle.vfs.create_directory(&raw));
+    if let Some(id) = prepare_vfs_action(emu, result) {
+        return wait_vfs_mutation(id, 0, 8);
     }
-    let path = emu.hle.translate_raw_path(&raw).hle();
-    let ok = fs::create_dir(&path).is_ok();
-    if !ok {
-        emu.hle.last_error = if path.exists() { 183 } else { 3 };
+    HleResult::Retn(8)
+}
+
+// BOOL CreateDirectoryW(LPCWSTR path, LPSECURITY_ATTRIBUTES attrs)
+// Decode UTF-16 text and create one directory through the shared VFS policy.
+fn hle_create_directory_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let result =
+        read_file_path_w(emu, arg(emu, 0)).and_then(|raw| emu.hle.vfs.create_directory(&raw));
+    if let Some(id) = prepare_vfs_action(emu, result) {
+        return wait_vfs_mutation(id, 0, 8);
     }
-    ret(emu, ok as u32);
     HleResult::Retn(8)
 }
 
 // BOOL RemoveDirectoryA(LPCSTR path)
-// Remove an empty translated host directory.
+// Remove an empty directory using shared VFS validation and errors.
 fn hle_remove_directory_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let raw = emu.memory.cstr_lossy(arg(emu, 0), 1024).hle();
-    if emu.hle.virtual_fs_enabled() {
-        ret(emu, 1);
-        return HleResult::Retn(4);
+    let result =
+        read_file_path_a(emu, arg(emu, 0)).and_then(|raw| emu.hle.vfs.remove_directory(&raw));
+    if let Some(id) = prepare_vfs_action(emu, result) {
+        return wait_vfs_mutation(id, 0, 4);
     }
-    let path = emu.hle.translate_raw_path(&raw).hle();
-    ret(emu, fs::remove_dir(path).is_ok() as u32);
+    HleResult::Retn(4)
+}
+
+// BOOL RemoveDirectoryW(LPCWSTR path)
+// Remove an empty directory using shared VFS validation and errors.
+fn hle_remove_directory_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let result =
+        read_file_path_w(emu, arg(emu, 0)).and_then(|raw| emu.hle.vfs.remove_directory(&raw));
+    if let Some(id) = prepare_vfs_action(emu, result) {
+        return wait_vfs_mutation(id, 0, 4);
+    }
     HleResult::Retn(4)
 }
 
 // BOOL SetFileAttributesA(LPCSTR path, DWORD attrs)
-// Accept attribute changes for existing translated files and directories.
+// Persist supported file attributes and reject unsupported changes.
 fn hle_set_file_attributes_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let raw = emu.memory.cstr_lossy(arg(emu, 0), 1024).hle();
-    let ok = emu.hle.set_file_attributes_path(&raw) as u32;
-    ret(emu, ok);
+    let attrs = arg(emu, 1);
+    let result =
+        read_file_path_a(emu, arg(emu, 0)).and_then(|raw| emu.hle.vfs.set_attributes(&raw, attrs));
+    if let Some(id) = prepare_vfs_action(emu, result) {
+        return wait_vfs_mutation(id, 0, 8);
+    }
+    HleResult::Retn(8)
+}
+
+// BOOL SetFileAttributesW(LPCWSTR path, DWORD attrs)
+// Persist supported attributes using the same policy for UTF-16 names.
+fn hle_set_file_attributes_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let attrs = arg(emu, 1);
+    let result =
+        read_file_path_w(emu, arg(emu, 0)).and_then(|raw| emu.hle.vfs.set_attributes(&raw, attrs));
+    if let Some(id) = prepare_vfs_action(emu, result) {
+        return wait_vfs_mutation(id, 0, 8);
+    }
     HleResult::Retn(8)
 }
 
 // HANDLE FindFirstFileA(LPCSTR pattern, WIN32_FIND_DATAA *out)
-// Enumerate host and virtual directory entries matching a DOS wildcard pattern.
+// Enumerate using shared VFS policy and checked ANSI output packing.
 fn hle_find_first_file_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let raw = emu.memory.cstr_lossy(arg(emu, 0), 1024).hle();
-    let out = arg(emu, 1);
-    find_first_file_impl(emu, "FindFirstFileA", &raw, out, false, 8)
+    let raw = read_file_path_a(emu, arg(emu, 0));
+    let result = find_first_file_impl(emu, raw, arg(emu, 1), write_find_data_a);
+    return_file_result(emu, result, INVALID_HANDLE_VALUE);
+    HleResult::Retn(8)
 }
+
+// HANDLE FindFirstFileW(LPCWSTR pattern, WIN32_FIND_DATAW *out)
+// Enumerate using shared VFS policy and checked UTF-16 output packing.
+fn hle_find_first_file_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let raw = read_file_path_w(emu, arg(emu, 0));
+    let result = find_first_file_impl(emu, raw, arg(emu, 1), write_find_data_w);
+    return_file_result(emu, result, INVALID_HANDLE_VALUE);
+    HleResult::Retn(8)
+}
+
+type FindDataWriter = fn(&mut Emulator, u32, &FindEntry) -> VfsResult<()>;
 
 fn find_first_file_impl(
     emu: &mut Emulator,
-    api_name: &str,
-    raw: &str,
+    raw: VfsResult<String>,
     out: u32,
-    wide: bool,
-    retn: u32,
-) -> HleResult {
-    let Some(found) = emu.hle.find_file_entries(raw) else {
-        trace_fs!("{api_name} pattern={raw:?} -> none last_error=2");
-        ret(emu, INVALID_HANDLE_VALUE);
-        return HleResult::Retn(retn);
-    };
-    let FindEntriesResult {
-        dir_raw,
-        pattern,
-        host_dir,
-        entries,
-    } = found;
-    if wide {
-        write_find_data_w(emu, out, &entries[0]);
-    } else {
-        write_find_data_a(emu, out, &entries[0]);
-    }
-    let handle = emu.hle.alloc_handle(Handle::Find { entries, index: 0 });
-    if let Some(dir) = host_dir.as_ref() {
-        trace_fs!(
-            "{api_name} pattern={raw:?} host_dir={dir:?} match={:?} -> handle={handle:08x}",
-            pattern
-        );
-    } else {
-        trace_fs!(
-            "{api_name} pattern={raw:?} dir={:?} match={:?} -> handle={handle:08x}",
-            dir_raw, pattern
-        );
-    }
-    ret(emu, handle);
-    HleResult::Retn(retn)
+    write_entry: FindDataWriter,
+) -> VfsResult<u32> {
+    let raw = raw?;
+    let found = emu.hle.vfs.find_entries(&raw)?;
+    write_entry(emu, out, &found.entries[0])?;
+    trace_fs!(
+        "FindFirstFile dir={:?} host={:?} pattern={:?} count={}",
+        found.dir_raw,
+        found.host_dir,
+        found.pattern,
+        found.entries.len()
+    );
+    Ok(emu.hle.alloc_handle(Handle::Find {
+        entries: found.entries,
+        index: 0,
+    }))
 }
 
 // HANDLE FindFirstFileExW(LPCWSTR pattern, FINDEX_INFO_LEVELS level, void *out, FINDEX_SEARCH_OPS search, void *filter, DWORD flags)
-// Enumerate host and virtual directory entries matching a wide DOS wildcard pattern.
+// Enumerate standard/basic name matches with checked UTF-16 output packing.
 fn hle_find_first_file_ex_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let raw = emu.memory.utf16z_lossy(arg(emu, 0), 1024).hle();
-    let out = arg(emu, 2);
-    find_first_file_impl(emu, "FindFirstFileExW", &raw, out, true, 24)
+    let raw = if arg(emu, 1) > 1 || arg(emu, 3) != 0 || arg(emu, 5) & !2 != 0 {
+        Err(87)
+    } else {
+        read_file_path_w(emu, arg(emu, 0))
+    };
+    let result = find_first_file_impl(emu, raw, arg(emu, 2), write_find_data_w);
+    return_file_result(emu, result, INVALID_HANDLE_VALUE);
+    HleResult::Retn(24)
+}
+
+fn find_next_file_impl(
+    emu: &mut Emulator,
+    handle: u32,
+    out: u32,
+    write_entry: FindDataWriter,
+) -> VfsResult<u32> {
+    let (next, entry) = match emu.hle.handle_mut(handle) {
+        Some(Handle::Find { entries, index }) => {
+            let next = index.checked_add(1).ok_or(18u32)?;
+            let entry = entries.get(next).ok_or(18u32)?;
+            (
+                next,
+                FindEntry {
+                    name: entry.name.clone(),
+                    attrs: entry.attrs,
+                    size: entry.size,
+                },
+            )
+        }
+        _ => return Err(6),
+    };
+    write_entry(emu, out, &entry)?;
+    if let Some(Handle::Find { index, .. }) = emu.hle.handle_mut(handle) {
+        *index = next;
+    }
+    Ok(1)
 }
 
 // BOOL FindNextFileA(HANDLE find, WIN32_FIND_DATAA *out)
-// Return the next directory entry from a tracked find handle.
+// Advance an enumeration only after writing its ANSI entry successfully.
 fn hle_find_next_file_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let h = arg(emu, 0);
-    let out = arg(emu, 1);
-    let entry = match emu.hle.handle_mut(h) {
-        Some(Handle::Find { entries, index }) => {
-            *index += 1;
-            entries.get(*index).map(|entry| FindEntry {
-                name: entry.name.clone(),
-                attrs: entry.attrs,
-                size: entry.size,
-            })
-        }
-        _ => None,
-    };
-    if let Some(entry) = entry {
-        write_find_data_a(emu, out, &entry);
-        trace_fs!(
-            "FindNextFileA handle={h:08x} -> name={:?} attrs={:08x} size={}",
-            entry.name, entry.attrs, entry.size
-        );
-        ret(emu, 1);
-    } else {
-        emu.hle.last_error = 18;
-        trace_fs!(
-            "FindNextFileA handle={h:08x} -> none last_error=18"
-        );
-        ret(emu, 0);
-    }
+    let result = find_next_file_impl(emu, arg(emu, 0), arg(emu, 1), write_find_data_a);
+    return_file_result(emu, result, 0);
     HleResult::Retn(8)
 }
 
 // BOOL FindNextFileW(HANDLE find, WIN32_FIND_DATAW *out)
-// Return the next directory entry from a tracked find handle as wide text.
+// Advance an enumeration only after writing its UTF-16 entry successfully.
 fn hle_find_next_file_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let h = arg(emu, 0);
-    let out = arg(emu, 1);
-    let entry = match emu.hle.handle_mut(h) {
-        Some(Handle::Find { entries, index }) => {
-            *index += 1;
-            entries.get(*index).map(|entry| FindEntry {
-                name: entry.name.clone(),
-                attrs: entry.attrs,
-                size: entry.size,
-            })
-        }
-        _ => None,
-    };
-    if let Some(entry) = entry {
-        write_find_data_w(emu, out, &entry);
-        trace_fs!(
-            "FindNextFileW handle={h:08x} -> name={:?} attrs={:08x} size={}",
-            entry.name, entry.attrs, entry.size
-        );
-        ret(emu, 1);
-    } else {
-        emu.hle.last_error = 18;
-        trace_fs!("FindNextFileW handle={h:08x} -> none last_error=18");
-        ret(emu, 0);
-    }
+    let result = find_next_file_impl(emu, arg(emu, 0), arg(emu, 1), write_find_data_w);
+    return_file_result(emu, result, 0);
     HleResult::Retn(8)
 }
 
@@ -757,92 +1263,54 @@ fn hle_find_close(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 // DWORD GetFileAttributesA(LPCSTR name)
 // Return minimal directory/archive attributes for translated paths.
 fn hle_get_file_attributes_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let raw = emu.memory.cstr_lossy(arg(emu, 0), 1024).hle();
-    let attrs = get_file_attributes_impl(&mut emu.hle, "GetFileAttributesA", &raw);
-    ret(emu, attrs);
+    let result = read_file_path_a(emu, arg(emu, 0)).and_then(|raw| emu.hle.vfs.metadata(&raw));
+    return_file_result(emu, result.map(|meta| meta.attrs), INVALID_HANDLE_VALUE);
     HleResult::Retn(4)
-}
-
-fn get_file_attributes_impl(hle: &mut Hle, api_name: &str, raw: &str) -> u32 {
-    match get_file_attribute_info_impl(hle, api_name, raw) {
-        Some((attrs, _)) => attrs,
-        None => INVALID_HANDLE_VALUE,
-    }
-}
-
-fn get_file_attribute_info_impl(hle: &mut Hle, api_name: &str, raw: &str) -> Option<(u32, u64)> {
-    match hle.file_attribute_info(raw) {
-        Some((attrs, size)) => {
-            trace_fs!("{api_name} name={raw:?} -> attrs={attrs:08x} size={size}");
-            Some((attrs, size))
-        }
-        None => {
-            trace_fs!("{api_name} name={raw:?} -> failed last_error=2");
-            None
-        }
-    }
 }
 
 // DWORD GetFullPathNameA(LPCSTR name, DWORD len, LPSTR buf, LPSTR *filepart)
 // Expand a guest path into the output buffer.
 fn hle_get_full_path_name_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let src_addr = arg(emu, 0);
-    let len = arg(emu, 1) as usize;
-    let dst = arg(emu, 2);
-    let file_part = arg(emu, 3);
-    let src = emu.memory.cstr_lossy(src_addr, 1024).hle();
-    let full = emu.hle.full_guest_path(&src);
-    if dst != 0 && len != 0 {
-        emu.memory.write_cstr(dst, &full, len).hle();
-    }
-    if file_part != 0 {
-        let slash = full.rfind('\\').map(|i| i + 1).unwrap_or(0);
-        emu.memory
-            .write_u32(file_part, dst.wrapping_add(slash as u32)).hle();
-    }
-    ret(emu, full.len() as u32);
+    let text = read_file_path_a(emu, arg(emu, 0)).and_then(|raw| full_path_text(&emu.hle, &raw));
+    let result =
+        text.and_then(|text| write_path_a(emu, &text, arg(emu, 1), arg(emu, 2), arg(emu, 3)));
+    return_file_result(emu, result, 0);
     HleResult::Retn(16)
 }
 
 // DWORD GetCurrentDirectoryA(DWORD len, LPSTR buf)
 // Return the current guest drive/path string.
 fn hle_get_current_directory_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let len = arg(emu, 0) as usize;
-    let dst = arg(emu, 1);
     let cwd = emu.hle.cwd_display();
-    if dst != 0 && len != 0 {
-        emu.memory.write_cstr(dst, &cwd, len).hle();
-    }
-    ret(emu, cwd.len() as u32);
+    let result = write_path_a(emu, &cwd, arg(emu, 0), arg(emu, 1), 0);
+    return_file_result(emu, result, 0);
     HleResult::Retn(8)
 }
 
 // DWORD GetCurrentDirectoryW(DWORD len, LPWSTR buf)
 // Return the current guest drive/path string as UTF-16.
 fn hle_get_current_directory_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let len = arg(emu, 0) as usize;
-    let dst = arg(emu, 1);
     let cwd = emu.hle.cwd_display();
-    if dst != 0 && len != 0 {
-        emu.memory.write_utf16z(dst, &cwd, len).hle();
-    }
-    ret(emu, cwd.encode_utf16().count() as u32);
+    let result = write_path_w(emu, &cwd, arg(emu, 0), arg(emu, 1), 0);
+    return_file_result(emu, result, 0);
     HleResult::Retn(8)
 }
 
 // BOOL SetCurrentDirectoryA(LPCSTR path)
-// Update the guest current drive/path using DOS path normalization.
+// Validate and update the process current directory while retaining drive state.
 fn hle_set_current_directory_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let raw = emu.memory.cstr_lossy(arg(emu, 0), 1024).hle();
-    let key = emu.hle.guest_path_key(&raw);
-    let mut chars = key.chars();
-    let drive = chars.next().unwrap_or_else(|| emu.hle.cwd_drive());
-    let path = key
-        .split_once(':')
-        .map(|(_, rest)| rest.to_string())
-        .unwrap_or_else(|| "\\".to_string());
-    emu.hle.set_cwd(drive, path);
-    ret(emu, 1);
+    let result =
+        read_file_path_a(emu, arg(emu, 0)).and_then(|raw| emu.hle.set_current_directory(&raw));
+    return_file_result(emu, result.map(|()| 1), 0);
+    HleResult::Retn(4)
+}
+
+// BOOL SetCurrentDirectoryW(LPCWSTR path)
+// Validate and update the process current directory while retaining drive state.
+fn hle_set_current_directory_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let result =
+        read_file_path_w(emu, arg(emu, 0)).and_then(|raw| emu.hle.set_current_directory(&raw));
+    return_file_result(emu, result.map(|()| 1), 0);
     HleResult::Retn(4)
 }
 
@@ -1094,8 +1562,8 @@ fn hle_drag_query_file_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 fn hle_get_system_time_as_file_time(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let out = arg(emu, 0);
     emu.refresh_guest_time();
-    let filetime = 116_444_736_000_000_000u64
-        + emu.guest_time_ms.saturating_mul(TICKS_PER_MILLISECOND);
+    let filetime =
+        116_444_736_000_000_000u64 + emu.guest_time_ms.saturating_mul(TICKS_PER_MILLISECOND);
     if out != 0 {
         write_filetime(emu, out, filetime);
     }
@@ -1332,17 +1800,17 @@ fn write_filetime(emu: &mut Emulator, addr: u32, filetime: u64) {
         .hle();
 }
 
-fn write_file_attribute_data(emu: &mut Emulator, out: u32, attrs: u32, size: u64) {
-    if out == 0 {
-        return;
+fn write_file_attribute_data(emu: &mut Emulator, out: u32, attrs: u32, size: u64) -> VfsResult<()> {
+    let mut data = [0; 36];
+    data[..4].copy_from_slice(&attrs.to_le_bytes());
+    for offset in [4, 12, 20] {
+        data[offset..offset + 8].copy_from_slice(&DEFAULT_FILETIME.to_le_bytes());
     }
-    emu.memory.memset(out, 0, 36).hle();
-    emu.memory.write_u32(out, attrs).hle();
-    write_filetime(emu, out + 4, DEFAULT_FILETIME);
-    write_filetime(emu, out + 12, DEFAULT_FILETIME);
-    write_filetime(emu, out + 20, DEFAULT_FILETIME);
-    emu.memory.write_u32(out + 28, (size >> 32) as u32).hle();
-    emu.memory.write_u32(out + 32, size as u32).hle();
+    data[28..32].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
+    data[32..36].copy_from_slice(&(size as u32).to_le_bytes());
+    emu.memory
+        .write_bytes_checked(out, &data)
+        .map_err(|_| ERROR_NOACCESS)
 }
 
 fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
@@ -1360,10 +1828,10 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
 // Translate the wide guest path and open a host file handle.
 fn hle_create_file_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let name = arg(emu, 0);
-    let raw_name = emu.memory.utf16z_lossy(name, 1024).unwrap_or_default();
+    let raw_name = read_file_path_w(emu, name);
     let access = arg(emu, 1);
     let creation = arg(emu, 4);
-    create_file_impl(emu, "CreateFileW", &raw_name, access, creation)
+    create_file_impl(emu, "CreateFileW", raw_name, access, creation)
 }
 
 // HANDLE CreateFileMappingA(HANDLE file, void *sec, DWORD protect, DWORD hi, DWORD lo, LPCSTR name)
@@ -1451,52 +1919,46 @@ fn hle_unmap_view_of_file(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 // DWORD GetFileAttributesW(LPCWSTR name)
 // Report host or virtual file attributes for a wide guest path.
 fn hle_get_file_attributes_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let name = arg(emu, 0);
-    let raw = emu.memory.utf16z_lossy(name, 1024).unwrap_or_default();
-    let attrs = get_file_attributes_impl(&mut emu.hle, "GetFileAttributesW", &raw);
-    ret(emu, attrs);
+    let result = read_file_path_w(emu, arg(emu, 0)).and_then(|raw| emu.hle.vfs.metadata(&raw));
+    return_file_result(emu, result.map(|meta| meta.attrs), INVALID_HANDLE_VALUE);
     HleResult::Retn(4)
 }
 
 // BOOL GetFileAttributesExW(LPCWSTR name, GET_FILEEX_INFO_LEVELS level, void *data)
 // Fill minimal wide file attribute data for host or virtual paths.
 fn hle_get_file_attributes_ex_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let raw = emu
-        .memory
-        .utf16z_lossy(arg(emu, 0), 1024)
-        .unwrap_or_default();
-    let out = arg(emu, 2);
-    match get_file_attribute_info_impl(&mut emu.hle, "GetFileAttributesExW", &raw) {
-        Some((attrs, size)) => {
-            write_file_attribute_data(emu, out, attrs, size);
-            ret(emu, 1);
-        }
-        None => {
-            ret(emu, 0);
-        }
-    }
+    let raw = read_file_path_w(emu, arg(emu, 0));
+    get_file_attributes_ex_impl(emu, raw, arg(emu, 1), arg(emu, 2));
     HleResult::Retn(12)
+}
+
+// BOOL GetFileAttributesExA(LPCSTR name, GET_FILEEX_INFO_LEVELS level, void *data)
+// Return shared VFS metadata through a checked output buffer.
+fn hle_get_file_attributes_ex_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let raw = read_file_path_a(emu, arg(emu, 0));
+    get_file_attributes_ex_impl(emu, raw, arg(emu, 1), arg(emu, 2));
+    HleResult::Retn(12)
+}
+
+fn get_file_attributes_ex_impl(emu: &mut Emulator, raw: VfsResult<String>, level: u32, out: u32) {
+    let result = raw.and_then(|raw| {
+        if level != 0 {
+            return Err(87);
+        }
+        let meta = emu.hle.vfs.metadata(&raw)?;
+        write_file_attribute_data(emu, out, meta.attrs, meta.size)?;
+        Ok(1)
+    });
+    return_file_result(emu, result, 0);
 }
 
 // DWORD GetFullPathNameW(LPCWSTR name, DWORD len, LPWSTR out, LPWSTR *filepart)
 // Normalize a wide path through the mounted guest path rules.
 fn hle_get_full_path_name_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let name = arg(emu, 0);
-    let len = arg(emu, 1) as usize;
-    let out = arg(emu, 2);
-    let file_part = arg(emu, 3);
-    let raw = emu.memory.utf16z_lossy(name, 1024).unwrap_or_default();
-    let key = emu.hle.guest_path_key(&raw);
-    if out != 0 && len != 0 {
-        emu.memory.write_utf16z(out, &key, len).hle();
-    }
-    if file_part != 0 {
-        let slash = key.rfind('\\').map(|idx| idx + 1).unwrap_or(0);
-        emu.memory
-            .write_u32(file_part, out.wrapping_add((slash as u32) * 2))
-            .hle();
-    }
-    ret(emu, key.encode_utf16().count() as u32);
+    let text = read_file_path_w(emu, arg(emu, 0)).and_then(|raw| full_path_text(&emu.hle, &raw));
+    let result =
+        text.and_then(|text| write_path_w(emu, &text, arg(emu, 1), arg(emu, 2), arg(emu, 3)));
+    return_file_result(emu, result, 0);
     HleResult::Retn(16)
 }
 
@@ -1510,32 +1972,24 @@ fn log_create_file(line: impl AsRef<str>) {
     println!("{line}");
 }
 
-fn open_compat_file(emu: &mut Emulator, raw: &str, access: u32, creation: u32) -> u32 {
-    match emu.hle.open_file_handle(raw, access, creation) {
-        FileOpen::Opened(h) => h,
-        FileOpen::Failed(last_error) => {
-            emu.hle.last_error = last_error;
-            INVALID_HANDLE_VALUE
-        }
-    }
-}
-
 fn create_file_mapping_common(emu: &mut Emulator, name: &str) -> u32 {
     let h = arg(emu, 0);
     if let Some(key) = kernel_object_key(name) {
         match emu.hle.named_kernel_objects.get(&key) {
             Some(NamedKernelObject::FileMapping(data)) => {
                 emu.hle.last_error = 183;
-                let handle = emu.hle.alloc_handle(Handle::FileMapping { data: data.clone() });
+                let handle = emu
+                    .hle
+                    .alloc_handle(Handle::FileMapping { data: data.clone() });
                 trace_fs!("CreateFileMapping name={name:?} -> existing {handle:08x}");
                 return handle;
             }
-            Some(NamedKernelObject::Event) => {
+            Some(NamedKernelObject::Sync(object)) if object.strong_count() != 0 => {
                 emu.hle.last_error = 6;
                 trace_fs!("CreateFileMapping name={name:?} -> wrong object type");
                 return 0;
             }
-            None => {}
+            _ => {}
         }
     }
     let data = match emu.hle.handle_mut(h) {
@@ -1567,16 +2021,18 @@ fn open_file_mapping_common(emu: &mut Emulator, name: &str) -> u32 {
     match emu.hle.named_kernel_objects.get(&key) {
         Some(NamedKernelObject::FileMapping(data)) => {
             emu.hle.last_error = 0;
-            let handle = emu.hle.alloc_handle(Handle::FileMapping { data: data.clone() });
+            let handle = emu
+                .hle
+                .alloc_handle(Handle::FileMapping { data: data.clone() });
             trace_fs!("OpenFileMapping name={name:?} -> {handle:08x}");
             handle
         }
-        Some(NamedKernelObject::Event) => {
+        Some(NamedKernelObject::Sync(object)) if object.strong_count() != 0 => {
             emu.hle.last_error = 6;
             trace_fs!("OpenFileMapping name={name:?} -> wrong object type");
             0
         }
-        None => {
+        _ => {
             emu.hle.last_error = 2;
             trace_fs!("OpenFileMapping name={name:?} -> missing");
             0
@@ -1587,9 +2043,9 @@ fn open_file_mapping_common(emu: &mut Emulator, name: &str) -> u32 {
 #[cfg(test)]
 mod kernel_file_tests {
     use super::{
-        delete_file_impl, get_file_attributes_impl, hle_get_module_file_name_a, hle_read_file,
-        hle_write_file, move_file_impl, set_file_pointer_distance, FileOpen, Hle, HleCallback,
-        HleEntry, HleResult, ERROR_NOACCESS, INVALID_HANDLE_VALUE,
+        hle_get_module_file_name_a, hle_read_file, hle_write_file, set_file_pointer_distance,
+        FileOpen, Hle, HleCallback, HleEntry, HleResult, VfsAction, ERROR_NOACCESS,
+        INVALID_HANDLE_VALUE,
     };
     use crate::cpu::Reg;
     use crate::memory::PagePerm;
@@ -1623,12 +2079,261 @@ mod kernel_file_tests {
     }
 
     #[test]
+    fn vfs_goal_virtual_metadata_reports_actual_size() {
+        let mut hle = Hle::new();
+        hle.add_virtual_file("C:\\Data\\File.bin", b"contents");
+        hle.add_async_virtual_file("C:\\Data\\Remote.bin", 37, false);
+        assert_eq!(hle.vfs.metadata("c:\\data\\file.BIN").unwrap().size, 8);
+        assert_eq!(hle.vfs.metadata("c:\\DATA\\remote.bin").unwrap().size, 37);
+    }
+
+    #[test]
+    fn vfs_goal_created_empty_directory_is_visible() {
+        let mut emu = Emulator::new();
+        emu.hle.add_virtual_file("C:\\seed.bin", b"seed");
+        prepare_stack(&mut emu, &[TEST_STACK + 0x100, 0]);
+        emu.memory
+            .write_bytes(TEST_STACK + 0x100, b"C:\\Empty\0")
+            .unwrap();
+        let entry = test_entry(super::hle_create_directory_a);
+        assert!(matches!(
+            super::hle_create_directory_a(&mut emu, &entry),
+            HleResult::Retn(8)
+        ));
+        assert_eq!(emu.cpu.reg(Reg::Eax), 1);
+        assert_eq!(
+            emu.hle
+                .vfs
+                .metadata("C:\\Empty")
+                .map(|meta| (meta.attrs, meta.size)),
+            Ok((0x10, 0))
+        );
+    }
+
+    #[test]
+    fn vfs_goal_missing_cwd_fails_without_changing_current_directory() {
+        let mut emu = Emulator::new();
+        emu.hle.add_virtual_file("C:\\Data\\seed.bin", b"seed");
+        emu.hle.set_cwd('C', "\\Data".into());
+        prepare_stack(&mut emu, &[TEST_STACK + 0x100]);
+        emu.memory
+            .write_bytes(TEST_STACK + 0x100, b"C:\\Missing\0")
+            .unwrap();
+        let entry = test_entry(super::hle_set_current_directory_a);
+        super::hle_set_current_directory_a(&mut emu, &entry);
+        assert_eq!(emu.cpu.reg(Reg::Eax), 0);
+        assert_eq!(emu.hle.last_error, 2);
+        assert_eq!(emu.hle.cwd_display(), "C:\\Data");
+    }
+
+    #[test]
+    fn vfs_goal_each_drive_retains_its_relative_directory() {
+        let mut hle = Hle::new();
+        hle.set_cwd('D', "\\Media".into());
+        hle.set_cwd('C', "\\Game".into());
+        assert_eq!(hle.full_guest_path("D:file.bin"), "D:\\Media\\file.bin");
+        assert_eq!(hle.full_guest_path("C:file.bin"), "C:\\Game\\file.bin");
+        assert_eq!(hle.full_guest_path("\\root.bin"), "C:\\root.bin");
+    }
+
+    #[test]
+    fn vfs_goal_process_cwd_does_not_overwrite_other_drive_state() {
+        let mut hle = Hle::new();
+        hle.add_virtual_file("C:\\Game\\seed", b"c");
+        hle.add_virtual_file("D:\\Media\\seed", b"d");
+        hle.set_current_directory("C:\\Game").unwrap();
+        assert_eq!(hle.full_guest_path("C:file"), "C:\\Game\\file");
+        hle.set_current_directory("D:\\Media").unwrap();
+        assert_eq!(hle.full_guest_path("C:file"), "C:\\file");
+        assert_eq!(hle.full_guest_path("D:file"), "D:\\Media\\file");
+    }
+
+    #[test]
+    fn vfs_goal_path_output_counts_encoded_units_and_checks_filepart() {
+        let mut emu = Emulator::new();
+        prepare_stack(&mut emu, &[]);
+        let out = TEST_STACK + 0x100;
+        let part = TEST_STACK + 0x80;
+        assert_eq!(
+            super::write_path_a(&mut emu, "C:\\Café\\name.dat", 0, 0, 0),
+            Ok(17)
+        );
+        assert_eq!(
+            super::write_path_a(&mut emu, "C:\\Café\\name.dat", 260, out, part),
+            Ok(16)
+        );
+        assert_eq!(emu.memory.read_u32(part).unwrap(), out + 8);
+        assert_eq!(emu.memory.read_u8(out + 6).unwrap(), 0xe9);
+        assert_eq!(
+            super::write_path_w(&mut emu, "C:\\😺\\é.txt", 260, out, part),
+            Ok(11)
+        );
+        assert_eq!(emu.memory.read_u32(part).unwrap(), out + 12);
+        assert_eq!(emu.memory.utf16z_lossy(out + 12, 260).unwrap(), "é.txt");
+        assert_eq!(
+            super::write_path_w(&mut emu, "C:\\x", 260, out, 0x5000_0000),
+            Err(ERROR_NOACCESS)
+        );
+        assert_eq!(
+            super::write_path_a(&mut emu, "C:\\x", 260, 0x5000_0000, 0),
+            Err(ERROR_NOACCESS)
+        );
+    }
+
+    #[test]
+    fn vfs_goal_failed_replace_preserves_destination() {
+        let root =
+            std::env::temp_dir().join(format!("wemu-vfs-failed-replace-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("target.dat"), b"original destination").unwrap();
+        let mut hle = Hle::new();
+        hle.set_drive_mount('C', root.clone());
+        let moved = hle
+            .vfs
+            .rename_file("C:\\missing.dat", Some("C:\\target.dat"), 1);
+        let bytes = fs::read(root.join("target.dat"));
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(moved, Err(2));
+        assert_eq!(bytes.unwrap(), b"original destination");
+    }
+
+    #[test]
+    fn vfs_goal_directory_and_lookup_results_match_host_and_memory() {
+        let root =
+            std::env::temp_dir().join(format!("wemu-vfs-directories-{}", std::process::id()));
+        fs::create_dir_all(root.join("Data")).unwrap();
+        fs::write(root.join("Data/Mixed.DAT"), b"contents").unwrap();
+        let mut native = Hle::new();
+        native.set_drive_mount('C', root.clone());
+        let mut memory = Hle::new();
+        memory.add_virtual_file("C:\\Data\\Mixed.DAT", b"contents");
+        for hle in [&mut native, &mut memory] {
+            assert_eq!(
+                hle.vfs.create_directory("c:\\data\\Empty"),
+                Ok(VfsAction::Complete)
+            );
+            assert_eq!(hle.vfs.create_directory("C:\\DATA\\EMPTY"), Err(183));
+            assert_eq!(hle.vfs.create_directory("C:\\Absent\\Child"), Err(3));
+            assert_eq!(hle.vfs.remove_directory("C:\\Data\\Mixed.DAT"), Err(267));
+            assert_eq!(hle.vfs.remove_directory("C:\\Data"), Err(145));
+            let entries = hle.vfs.find_entries("C:\\dAtA\\*").unwrap().entries;
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|e| (e.name.as_str(), e.attrs, e.size))
+                    .collect::<Vec<_>>(),
+                vec![("Empty", 0x10, 0), ("Mixed.DAT", 0x80, 8)]
+            );
+            assert_eq!(
+                hle.vfs.remove_directory("C:\\DATA\\empty"),
+                Ok(VfsAction::Complete)
+            );
+            assert_eq!(hle.vfs.metadata("C:\\Data\\Empty"), Err(2));
+            assert_eq!(hle.vfs.metadata("Q:\\Data\\Missing"), Err(3));
+            assert_eq!(hle.vfs.metadata("0:\\invalid"), Err(123));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vfs_goal_metadata_bad_output_preserves_enumeration_position() {
+        let mut emu = Emulator::new();
+        emu.hle.add_virtual_file("C:\\Data\\A.bin", b"a");
+        emu.hle.add_virtual_file("C:\\Data\\B.bin", b"bb");
+        prepare_stack(&mut emu, &[]);
+        let handle = super::find_first_file_impl(
+            &mut emu,
+            Ok("C:\\Data\\*".into()),
+            TEST_STACK + 0x100,
+            super::write_find_data_w,
+        )
+        .unwrap();
+        assert_eq!(
+            super::find_next_file_impl(&mut emu, handle, 0x5000_0000, super::write_find_data_w),
+            Err(ERROR_NOACCESS)
+        );
+        assert_eq!(
+            super::find_next_file_impl(
+                &mut emu,
+                handle,
+                TEST_STACK + 0x100,
+                super::write_find_data_w
+            ),
+            Ok(1)
+        );
+        assert_eq!(
+            emu.memory
+                .utf16z_lossy(TEST_STACK + 0x100 + 44, 260)
+                .unwrap(),
+            "B.bin"
+        );
+        super::get_file_attributes_ex_impl(&mut emu, Ok("C:\\Data\\A.bin".into()), 0, 0x5000_0000);
+        assert_eq!(emu.cpu.reg(Reg::Eax), 0);
+        assert_eq!(emu.hle.last_error, ERROR_NOACCESS);
+    }
+
+    #[test]
+    fn vfs_goal_file_mutations_preserve_names_and_errors() {
+        let mut hle = Hle::new();
+        hle.add_virtual_file("C:\\Data\\Source.bin", b"source");
+        hle.add_virtual_file("C:\\Data\\Target.bin", b"target");
+        assert_eq!(
+            hle.vfs
+                .rename_file("C:\\data\\source.bin", Some("C:\\Data\\Target.bin"), 0),
+            Err(183)
+        );
+        assert_eq!(
+            hle.virtual_file_bytes("C:\\Data\\Target.bin").unwrap(),
+            b"target"
+        );
+        assert_eq!(
+            hle.virtual_file_bytes("C:\\Data\\Source.bin").unwrap(),
+            b"source"
+        );
+        assert_eq!(
+            hle.vfs.rename_file("C:\\Data\\Source.bin", None, 4),
+            Err(120)
+        );
+        assert_eq!(
+            hle.virtual_file_bytes("C:\\Data\\Source.bin").unwrap(),
+            b"source"
+        );
+        assert_eq!(
+            hle.vfs
+                .rename_file("C:\\Data\\Source.bin", Some("C:\\Data\\Renamed.bin"), 0),
+            Ok(VfsAction::Complete)
+        );
+        let entries = hle.vfs.find_entries("C:\\Data\\*").unwrap().entries;
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Renamed.bin", "Target.bin"]
+        );
+        assert_eq!(
+            hle.vfs.delete_file("c:\\DATA\\RENAMED.BIN"),
+            Ok(VfsAction::Complete)
+        );
+        assert_eq!(
+            hle.vfs.delete_file("C:\\Data\\Target.bin"),
+            Ok(VfsAction::Complete)
+        );
+        assert_eq!(hle.vfs.directory("C:\\Data"), Ok(()));
+        assert_eq!(
+            hle.vfs.remove_directory("C:\\Data"),
+            Ok(VfsAction::Complete)
+        );
+    }
+
+    #[test]
     fn read_file_bad_buffer_fails_with_error_noaccess() {
         let mut emu = Emulator::new();
         emu.hle.add_virtual_file("C:\\Data\\v.dat", b"data");
         let handle = match emu.hle.open_file_handle("C:\\Data\\v.dat", 0x8000_0000, 3) {
             FileOpen::Opened(handle) => handle,
             FileOpen::Failed(err) => panic!("virtual file open failed: {err}"),
+            FileOpen::Pending(_) => panic!("unexpected async open"),
         };
         prepare_stack(&mut emu, &[handle, 0x5000_0000, 4, 0]);
         let entry = test_entry(hle_read_file);
@@ -1673,10 +2378,7 @@ mod kernel_file_tests {
             set_file_pointer_distance(0xffff_fffc, Some(0xffff_ffff)),
             -4
         );
-        assert_eq!(
-            set_file_pointer_distance(0xffff_fffc, Some(0)),
-            0xffff_fffc
-        );
+        assert_eq!(set_file_pointer_distance(0xffff_fffc, Some(0)), 0xffff_fffc);
     }
 
     #[test]
@@ -1690,20 +2392,29 @@ mod kernel_file_tests {
         let mut hle = Hle::new();
         hle.set_drive_mount('C', root.clone());
         assert_eq!(
-            get_file_attributes_impl(&mut hle, "TestAttrs", "C:\\host.dat"),
+            hle.vfs
+                .metadata("C:\\host.dat")
+                .map_or(INVALID_HANDLE_VALUE, |meta| meta.attrs),
             0x80
         );
-        assert!(delete_file_impl(&mut hle, "C:\\host.dat"));
+        assert_eq!(hle.vfs.delete_file("C:\\host.dat"), Ok(VfsAction::Complete));
 
         let mut hle = Hle::new();
         hle.add_virtual_file("C:\\Data\\Virtual.DAT", b"vfs");
         assert_eq!(
-            get_file_attributes_impl(&mut hle, "TestAttrs", "C:\\Data\\Virtual.DAT"),
+            hle.vfs
+                .metadata("C:\\Data\\Virtual.DAT")
+                .map_or(INVALID_HANDLE_VALUE, |meta| meta.attrs),
             0x80
         );
-        assert!(delete_file_impl(&mut hle, "C:\\Data\\Virtual.DAT"));
         assert_eq!(
-            get_file_attributes_impl(&mut hle, "TestAttrs", "C:\\Data\\Virtual.DAT"),
+            hle.vfs.delete_file("C:\\Data\\Virtual.DAT"),
+            Ok(VfsAction::Complete)
+        );
+        assert_eq!(
+            hle.vfs
+                .metadata("C:\\Data\\Virtual.DAT")
+                .map_or(INVALID_HANDLE_VALUE, |meta| meta.attrs),
             INVALID_HANDLE_VALUE
         );
 
@@ -1720,29 +2431,36 @@ mod kernel_file_tests {
 
         let mut hle = Hle::new();
         hle.set_drive_mount('C', root.clone());
-        assert!(move_file_impl(
-            &mut hle,
-            "C:\\from.dat",
-            Some("C:\\to.dat"),
-            1
-        ));
+        assert_eq!(
+            hle.vfs.rename_file("C:\\from.dat", Some("C:\\to.dat"), 1),
+            Ok(VfsAction::Complete)
+        );
         assert_eq!(fs::read(root.join("to.dat")).unwrap(), b"from");
 
         let mut hle = Hle::new();
         hle.add_virtual_file("C:\\Data\\from.dat", b"vfs");
-        assert!(move_file_impl(
-            &mut hle,
-            "C:\\Data\\from.dat",
-            Some("C:\\Data\\to.dat"),
-            0
-        ));
         assert_eq!(
-            get_file_attributes_impl(&mut hle, "TestAttrs", "C:\\Data\\to.dat"),
+            hle.vfs
+                .rename_file("C:\\Data\\from.dat", Some("C:\\Data\\to.dat"), 0),
+            Ok(VfsAction::Complete)
+        );
+        assert_eq!(
+            hle.vfs
+                .metadata("C:\\Data\\to.dat")
+                .map_or(INVALID_HANDLE_VALUE, |meta| meta.attrs),
             0x80
         );
-        assert!(move_file_impl(&mut hle, "C:\\Data\\to.dat", None, 0));
+        // A null destination is not an immediate delete operation.
+        assert_eq!(hle.vfs.rename_file("C:\\Data\\to.dat", None, 0), Err(87));
+        assert_eq!(hle.virtual_file_bytes("C:\\Data\\to.dat").unwrap(), b"vfs");
         assert_eq!(
-            get_file_attributes_impl(&mut hle, "TestAttrs", "C:\\Data\\to.dat"),
+            hle.vfs.delete_file("C:\\Data\\to.dat"),
+            Ok(VfsAction::Complete)
+        );
+        assert_eq!(
+            hle.vfs
+                .metadata("C:\\Data\\to.dat")
+                .map_or(INVALID_HANDLE_VALUE, |meta| meta.attrs),
             INVALID_HANDLE_VALUE
         );
 
@@ -1761,6 +2479,7 @@ mod kernel_file_tests {
         match hle.open_file_handle("C:\\mixed.dat", 0x8000_0000, 3) {
             FileOpen::Opened(_) => {}
             FileOpen::Failed(err) => panic!("case-insensitive host open failed: {err}"),
+            FileOpen::Pending(_) => panic!("unexpected async open"),
         }
         match hle.open_file_handle("C:\\Mixed.DAT", 0x4000_0000, 1) {
             FileOpen::Failed(80) => {}

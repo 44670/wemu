@@ -1,0 +1,873 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="robots" content="index,follow,max-image-preview:large">
+    <meta name="description" content="wemu runs classic 32-bit Windows games in WebAssembly with a browser-first Win32 HLE runtime.">
+    <meta property="og:site_name" content="wemu">
+    <meta property="og:title" content="wemu - Classic Windows Games in WebAssembly">
+    <meta property="og:description" content="Run old 32-bit Windows games in the browser with a WASM-first Win32 HLE emulator.">
+    <meta property="og:url" content="https://wemu.dev/">
+    <meta property="og:type" content="website">
+    <meta property="og:image" content="https://wemu.dev/icons/wemu-icon-512.png">
+    <meta property="og:image:width" content="512">
+    <meta property="og:image:height" content="512">
+    <meta property="og:image:alt" content="wemu Windows 98 style window logo">
+    <meta name="twitter:card" content="summary">
+    <meta name="twitter:title" content="wemu - Classic Windows Games in WebAssembly">
+    <meta name="twitter:description" content="A WASM-first Win32 HLE emulator for classic games.">
+    <meta name="twitter:image" content="https://wemu.dev/icons/wemu-icon-512.png">
+    <meta name="twitter:image:alt" content="wemu Windows 98 style window logo">
+    <title>wemu - Classic Windows Games in WebAssembly</title>
+    <link rel="canonical" href="https://wemu.dev/">
+    <link rel="icon" href="/icons/wemu-icon-192.png" type="image/png">
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "@id": "https://wemu.dev/#website",
+            "name": "wemu",
+            "url": "https://wemu.dev/",
+            "inLanguage": "en"
+          },
+          {
+            "@type": "SoftwareApplication",
+            "@id": "https://wemu.dev/#app",
+            "name": "wemu",
+            "url": "https://wemu.dev/",
+            "applicationCategory": "GameApplication",
+            "operatingSystem": "Web browser",
+            "browserRequirements": "Requires a modern browser with WebAssembly.",
+            "description": "wemu runs classic 32-bit Windows games in WebAssembly using a browser-first Win32 HLE runtime.",
+            "image": "https://wemu.dev/icons/wemu-icon-512.png",
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            }
+          }
+        ]
+      }
+    </script>
+    <style>
+      :root {
+        color-scheme: light;
+        --ink: #15211f;
+        --muted: #596763;
+        --paper: #fbfaf6;
+        --surface: #ffffff;
+        --line: #d8ded9;
+        --teal: #15756b;
+        --teal-dark: #073b35;
+        --blue: #245cc8;
+        --coral: #e45b4f;
+        --gold: #f2c14e;
+        --magenta: #e83fb3;
+        --white: #fffefa;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html {
+        scroll-behavior: smooth;
+      }
+
+      body {
+        margin: 0;
+        overflow-x: hidden;
+        background: var(--paper);
+        color: var(--ink);
+        font: 16px/1.55 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+
+      a {
+        color: inherit;
+      }
+
+      img {
+        display: block;
+        max-width: 100%;
+      }
+
+      .hero {
+        position: relative;
+        display: grid;
+        grid-template-rows: auto minmax(0, 1fr);
+        min-height: 680px;
+        min-height: min(760px, 78svh);
+        overflow: hidden;
+        color: var(--white);
+        isolation: isolate;
+      }
+
+      .hero canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        background: #15756b;
+        z-index: -2;
+      }
+
+      .hero::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background:
+          linear-gradient(90deg, rgba(5, 35, 31, 0.94) 0%, rgba(5, 35, 31, 0.82) 43%, rgba(5, 35, 31, 0.48) 72%, rgba(5, 35, 31, 0.62) 100%),
+          linear-gradient(180deg, rgba(5, 35, 31, 0.28), rgba(5, 35, 31, 0.78));
+        z-index: -1;
+      }
+
+      .nav {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 20px;
+        min-height: 72px;
+        padding: max(18px, env(safe-area-inset-top)) clamp(18px, 5vw, 72px) 12px;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        font-weight: 850;
+        text-decoration: none;
+      }
+
+      .brand-mark {
+        width: 36px;
+        height: 36px;
+        border-radius: 7px;
+        background: url("/icons/wemu-icon-192.png") center / cover no-repeat;
+        box-shadow: 0 12px 26px rgba(0, 0, 0, 0.28);
+      }
+
+      .nav-links {
+        display: flex;
+        align-items: center;
+        gap: clamp(12px, 2.4vw, 28px);
+        font-weight: 760;
+      }
+
+      .nav-links a {
+        color: rgba(255, 254, 250, 0.86);
+        text-decoration: none;
+      }
+
+      .nav-links a:hover {
+        color: var(--white);
+      }
+
+      .hero-copy {
+        align-self: end;
+        width: min(1120px, calc(100vw - 36px));
+        margin: 0 auto;
+        padding: 14vh 0 12vh;
+      }
+
+      h1,
+      h2,
+      h3,
+      p {
+        margin-top: 0;
+      }
+
+      h1 {
+        max-width: 740px;
+        margin-bottom: 16px;
+        font-size: 104px;
+        line-height: 0.92;
+        letter-spacing: 0;
+      }
+
+      h2 {
+        margin-bottom: 14px;
+        font-size: 54px;
+        line-height: 1;
+        letter-spacing: 0;
+      }
+
+      h3 {
+        margin-bottom: 8px;
+        font-size: 20px;
+        line-height: 1.18;
+        letter-spacing: 0;
+      }
+
+      .tagline {
+        max-width: 760px;
+        margin-bottom: 18px;
+        font-size: 42px;
+        font-weight: 820;
+        line-height: 1.08;
+        letter-spacing: 0;
+      }
+
+      .subcopy {
+        max-width: 680px;
+        margin-bottom: 0;
+        color: rgba(255, 254, 250, 0.86);
+        font-size: 21px;
+      }
+
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        margin-top: 30px;
+      }
+
+      .button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 52px;
+        padding: 0 22px;
+        border: 2px solid rgba(255, 254, 250, 0.86);
+        border-radius: 8px;
+        background: var(--coral);
+        color: var(--white);
+        font-weight: 850;
+        text-decoration: none;
+        box-shadow: 0 18px 38px rgba(20, 10, 8, 0.24);
+      }
+
+      .button:hover {
+        background: #c94d42;
+      }
+
+      .button.secondary {
+        background: rgba(255, 254, 250, 0.12);
+      }
+
+      .button.light {
+        border-color: var(--teal);
+        background: var(--teal);
+      }
+
+      .section {
+        padding: clamp(54px, 8vw, 104px) clamp(18px, 5vw, 72px);
+      }
+
+      .section.alt {
+        background: #eef5f2;
+      }
+
+      .section.dark {
+        background: #0c2f2b;
+        color: var(--white);
+      }
+
+      .section-inner {
+        width: min(1120px, 100%);
+        min-width: 0;
+        margin: 0 auto;
+      }
+
+      .split {
+        display: grid;
+        grid-template-columns: minmax(0, 0.86fr) minmax(320px, 1.14fr);
+        gap: clamp(28px, 6vw, 72px);
+        align-items: start;
+      }
+
+      .eyebrow {
+        margin-bottom: 10px;
+        color: var(--teal);
+        font-size: 13px;
+        font-weight: 850;
+        letter-spacing: 0.09em;
+        text-transform: uppercase;
+      }
+
+      .section.dark .eyebrow {
+        color: var(--gold);
+      }
+
+      .lead {
+        max-width: 760px;
+        color: var(--muted);
+        font-size: 21px;
+      }
+
+      .section.dark .lead,
+      .section.dark p {
+        color: rgba(255, 254, 250, 0.78);
+      }
+
+      .steps,
+      .feature-grid,
+      .compare-grid,
+      .limit-grid {
+        display: grid;
+        gap: 14px;
+      }
+
+      .steps {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+
+      .feature-grid,
+      .compare-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+
+      .limit-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .tile,
+      .step,
+      .compare,
+      .limit {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--surface);
+      }
+
+      .step,
+      .tile,
+      .compare,
+      .limit {
+        padding: 20px;
+      }
+
+      .step-number {
+        display: inline-grid;
+        width: 34px;
+        height: 34px;
+        margin-bottom: 14px;
+        place-items: center;
+        border-radius: 8px;
+        background: var(--teal);
+        color: var(--white);
+        font-weight: 850;
+      }
+
+      .tile p,
+      .step p,
+      .compare p,
+      .limit p {
+        margin-bottom: 0;
+        color: var(--muted);
+      }
+
+      .tile strong {
+        color: var(--teal-dark);
+      }
+
+      .screens {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 14px;
+        margin-top: 28px;
+      }
+
+      .screen {
+        overflow: hidden;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: #101413;
+      }
+
+      .screen img {
+        width: 100%;
+        aspect-ratio: 4 / 3;
+        object-fit: cover;
+      }
+
+      .screen figcaption {
+        padding: 10px 12px;
+        color: var(--white);
+        font-weight: 760;
+      }
+
+      .compare {
+        background: rgba(255, 254, 250, 0.08);
+        border-color: rgba(255, 254, 250, 0.18);
+      }
+
+      .compare h3,
+      .compare a {
+        color: var(--white);
+      }
+
+      .compare p {
+        color: rgba(255, 254, 250, 0.75);
+      }
+
+      .feature-icon {
+        display: inline-grid;
+        width: 44px;
+        height: 44px;
+        margin-bottom: 14px;
+        place-items: center;
+        border-radius: 8px;
+        background: #e6f2ef;
+        color: var(--teal);
+      }
+
+      .feature-icon svg {
+        width: 26px;
+        height: 26px;
+        stroke: currentColor;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        fill: none;
+      }
+
+      .status-list {
+        display: grid;
+        gap: 10px;
+        margin: 22px 0 0;
+        padding: 0;
+        list-style: none;
+      }
+
+      .status-list li {
+        display: flex;
+        gap: 10px;
+        align-items: flex-start;
+        color: var(--muted);
+      }
+
+      .status-list li::before {
+        content: "";
+        flex: 0 0 auto;
+        width: 10px;
+        height: 10px;
+        margin-top: 8px;
+        border-radius: 50%;
+        background: var(--coral);
+      }
+
+      .legal {
+        border-top: 1px solid var(--line);
+        padding: 34px clamp(18px, 5vw, 72px);
+        background: var(--surface);
+        color: var(--muted);
+        font-size: 14px;
+      }
+
+      .legal-inner {
+        display: flex;
+        width: min(1120px, 100%);
+        margin: 0 auto;
+        gap: 18px;
+        justify-content: space-between;
+      }
+
+      .legal p {
+        max-width: 760px;
+        margin-bottom: 0;
+      }
+
+      .legal a {
+        color: var(--teal-dark);
+        font-weight: 760;
+        text-decoration: none;
+      }
+
+      @media (max-width: 820px) {
+        .hero {
+          min-height: 640px;
+          min-height: 72svh;
+        }
+
+        .nav {
+          min-height: 64px;
+          padding: max(14px, env(safe-area-inset-top)) 18px 8px;
+        }
+
+        .nav-links {
+          display: none;
+        }
+
+        .hero-copy {
+          padding: 64px 0 72px;
+        }
+
+        h1 {
+          font-size: 58px;
+        }
+
+        h2 {
+          font-size: 36px;
+          line-height: 1.04;
+        }
+
+        .tagline {
+          max-width: calc(100vw - 36px);
+          font-size: 23px;
+        }
+
+        .subcopy,
+        .lead {
+          max-width: calc(100vw - 36px);
+          font-size: 17px;
+        }
+
+        .split,
+        .steps,
+        .feature-grid,
+        .compare-grid,
+        .limit-grid,
+        .screens {
+          grid-template-columns: 1fr;
+        }
+
+        .legal-inner {
+          flex-direction: column;
+        }
+      }
+
+      @media (max-width: 600px) {
+        .section {
+          padding-top: 48px;
+          padding-right: 18px;
+          padding-bottom: 48px;
+          padding-left: 18px;
+        }
+
+        .section-inner {
+          width: min(354px, calc(100vw - 36px));
+          margin-left: 0;
+        }
+
+        .hero-copy {
+          width: min(354px, calc(100vw - 36px));
+          margin-left: 18px;
+          margin-right: auto;
+        }
+
+        .actions {
+          display: grid;
+          grid-template-columns: 1fr;
+          width: min(260px, 100%);
+        }
+
+        .tagline,
+        .subcopy,
+        .lead {
+          max-width: min(354px, calc(100vw - 36px));
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="hero">
+      <canvas id="heroScene" aria-hidden="true"></canvas>
+      <nav class="nav" aria-label="Primary">
+        <a class="brand" href="/">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span>wemu</span>
+        </a>
+        <div class="nav-links">
+          <a href="#try">Play</a>
+          <a href="#wasm">Optimized for WASM</a>
+          <a href="#status">Status</a>
+          <a href="https://github.com/44670/wemu" rel="noopener noreferrer">GitHub</a>
+        </div>
+      </nav>
+      <section class="hero-copy" aria-labelledby="hero-title">
+        <h1 id="hero-title">wemu</h1>
+        <p class="tagline">Classic 32-bit Windows games, running in WebAssembly.</p>
+        <p class="subcopy">wemu is a browser-first Win32 HLE emulator for old games. It opens a local ZIP, maps the game into a compact runtime, and runs without uploading your files.</p>
+        <div class="actions">
+          <a class="button" href="/player/">Play</a>
+          <a class="button secondary" href="#wasm">Why WASM-first</a>
+          <a class="button secondary" href="https://github.com/44670/wemu" rel="noopener noreferrer">GitHub</a>
+        </div>
+      </section>
+    </header>
+
+    <main>
+      <section id="try" class="section">
+        <div class="section-inner split">
+          <div>
+            <p class="eyebrow">Play it Now</p>
+            <h2>Open a ZIP and play from the browser.</h2>
+            <p class="lead">The player supports desktop browsers and mobile Safari, including iOS and iPadOS. On iPhone and iPad, wemu guides you through adding the player to the Home Screen before launching games.</p>
+            <div class="actions">
+              <a class="button light" href="/player/">Open Player</a>
+              <a class="button light secondary" href="https://github.com/44670/wemu" rel="noopener noreferrer">Source Code</a>
+            </div>
+          </div>
+          <div class="steps" aria-label="Steps to play">
+            <article class="step">
+              <span class="step-number">1</span>
+              <h3>Zip the game folder</h3>
+              <p>Keep the executable and data files together. For large archives, create the ZIP in store mode with no compression.</p>
+            </article>
+            <article class="step">
+              <span class="step-number">2</span>
+              <h3>Choose the program</h3>
+              <p>If the archive contains multiple EXE files, the player asks which one to start.</p>
+            </article>
+            <article class="step">
+              <span class="step-number">3</span>
+              <h3>Play locally</h3>
+              <p>The browser reads your files locally. No account, installer, or cloud upload is required.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section alt">
+        <div class="section-inner">
+          <p class="eyebrow">Screenshots</p>
+          <h2>Current compatibility targets.</h2>
+          <p class="lead">wemu is experimental. These screenshots use non-commercial Windows-compatible apps and games currently used to guide reusable Win32 behavior.</p>
+          <div class="screens">
+            <figure class="screen">
+              <img src="/assets/sol.png" alt="Solitaire running in wemu" loading="lazy">
+              <figcaption>Solitaire</figcaption>
+            </figure>
+            <figure class="screen">
+              <img src="/assets/mine.png" alt="WineMine running in wemu" loading="lazy">
+              <figcaption>WineMine</figcaption>
+            </figure>
+            <figure class="screen">
+              <img src="/assets/windepth.png" alt="WinDepth running in wemu" loading="lazy">
+              <figcaption>WinDepth</figcaption>
+            </figure>
+          </div>
+        </div>
+      </section>
+
+      <section id="wasm" class="section dark">
+        <div class="section-inner">
+          <p class="eyebrow">Optimized for WASM</p>
+          <h2>Designed for a shorter path from Win32 to browser graphics.</h2>
+          <p class="lead">Different emulator projects choose different compatibility layers. wemu deliberately skips the guest OS, kernel, and hardware layers, and implements the Win32 APIs old games need directly in Rust and WASM.</p>
+          <div class="compare-grid">
+            <article class="compare">
+              <h3><a href="https://github.com/copy/v86" rel="noopener noreferrer">v86</a></h3>
+              <p>Emulates an x86 PC and hardware in the browser.</p>
+            </article>
+            <article class="compare">
+              <h3><a href="https://github.com/danoon2/Boxedwine" rel="noopener noreferrer">BoxedWine</a></h3>
+              <p>Runs 32-bit Wine and emulates the Linux kernel and CPU.</p>
+            </article>
+            <article class="compare">
+              <h3>wemu</h3>
+              <p>Implements focused Win32 HLE for classic game paths inside a compact WASM runtime.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-inner">
+          <p class="eyebrow">Performance Model</p>
+          <h2>Native API paths and fast guest memory.</h2>
+          <div class="feature-grid">
+            <article class="tile">
+              <span class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M5 7h14v10H5z"/><path d="M8 11h8"/><path d="M8 15h5"/></svg>
+              </span>
+              <h3>Win32 HLE</h3>
+              <p><strong>Kernel32, USER, GDI, WinMM, DirectDraw, CRT, and COM</strong> calls run through host-side emulator code instead of a full guest Windows stack.</p>
+            </article>
+            <article class="tile">
+              <span class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M4 16V8l8-4 8 4v8l-8 4z"/><path d="M12 4v16"/><path d="m4 8 8 4 8-4"/></svg>
+              </span>
+              <h3>GDI and DirectDraw</h3>
+              <p>2D-heavy games get a direct path from emulated Win32 graphics calls to browser or SDL2 presentation.</p>
+            </article>
+            <article class="tile">
+              <span class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M4 12h16"/><path d="M4 17h16"/><path d="M8 5v14"/><path d="M16 5v14"/></svg>
+              </span>
+              <h3>Fastmem-style memory</h3>
+              <p>Guest addresses are directly usable inside a reserved host or WASM address range, avoiding SoftMMU dispatch on normal loads and stores.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section id="status" class="section alt">
+        <div class="section-inner split">
+          <div>
+            <p class="eyebrow">Status</p>
+            <h2>Experimental, focused, and still incomplete.</h2>
+            <p class="lead">wemu is useful for trying classic 32-bit Windows games in the browser, on iOS/iPadOS, or through the SDL2 frontend, but it is not a general-purpose Windows emulator.</p>
+          </div>
+          <div>
+            <div class="limit-grid">
+              <article class="limit">
+                <h3>Current priorities</h3>
+                <ul class="status-list">
+                  <li>Improve old game compatibility.</li>
+                  <li>Smooth live play across browser, iOS/iPadOS, and SDL2.</li>
+                  <li>Improve Win32 UI behavior: messages, timers, dialogs, menus, and controls.</li>
+                  <li>Improve GDI and DirectDraw correctness.</li>
+                </ul>
+              </article>
+              <article class="limit">
+                <h3>Current limitations</h3>
+                <ul class="status-list">
+                  <li>Many games still hit missing x86 instructions or Win32 APIs.</li>
+                  <li>Sound output is not implemented yet.</li>
+                  <li>Kernel drivers and 16-bit Windows applications are non-goals for now.</li>
+                </ul>
+              </article>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="legal">
+      <div class="legal-inner">
+        <p>wemu does not include games, copyrighted game data, Windows system files, or runtime DLLs. Use only software and media that you are legally allowed to run. Windows is a trademark of Microsoft Corporation. wemu is not affiliated with, endorsed by, or sponsored by Microsoft.</p>
+        <a href="https://github.com/44670/wemu" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </footer>
+    <script>
+      const canvas = document.getElementById("heroScene");
+      const ctx = canvas.getContext("2d");
+      const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+      let width = 0;
+      let height = 0;
+      let raf = 0;
+
+      function resize() {
+        const scale = Math.min(2, window.devicePixelRatio || 1);
+        const rect = canvas.getBoundingClientRect();
+        width = Math.max(1, Math.floor(rect.width * scale));
+        height = Math.max(1, Math.floor(rect.height * scale));
+        canvas.width = width;
+        canvas.height = height;
+      }
+
+      function roundedRect(x, y, w, h, r) {
+        const radius = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + radius, y);
+        ctx.lineTo(x + w - radius, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+        ctx.lineTo(x + w, y + h - radius);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+        ctx.lineTo(x + radius, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+        ctx.lineTo(x, y + radius);
+        ctx.quadraticCurveTo(x, y, x + radius, y);
+        ctx.closePath();
+      }
+
+      function fillRoundedRect(x, y, w, h, r, color) {
+        roundedRect(x, y, w, h, r);
+        ctx.fillStyle = color;
+        ctx.fill();
+      }
+
+      function drawWindowChrome(x, y, w, h, titleColor, bodyColor) {
+        ctx.fillStyle = "rgba(2, 13, 17, 0.34)";
+        ctx.fillRect(x + w * 0.035, y + w * 0.035, w, h);
+        ctx.fillStyle = "#c9cecc";
+        ctx.fillRect(x, y, w, h);
+        ctx.fillStyle = "#f8fbf7";
+        ctx.fillRect(x, y, w, h * 0.025);
+        ctx.fillRect(x, y, w * 0.018, h);
+        ctx.fillStyle = "#5a6262";
+        ctx.fillRect(x, y + h - h * 0.026, w, h * 0.026);
+        ctx.fillRect(x + w - w * 0.018, y, w * 0.018, h);
+        ctx.fillStyle = titleColor;
+        ctx.fillRect(x + w * 0.045, y + h * 0.06, w * 0.91, h * 0.16);
+        ctx.fillStyle = "#d7dcdb";
+        const close = h * 0.10;
+        ctx.fillRect(x + w * 0.84, y + h * 0.09, close, close);
+        ctx.fillStyle = "#15211f";
+        ctx.lineWidth = Math.max(2, close * 0.14);
+        ctx.beginPath();
+        ctx.moveTo(x + w * 0.865, y + h * 0.115);
+        ctx.lineTo(x + w * 0.905, y + h * 0.155);
+        ctx.moveTo(x + w * 0.905, y + h * 0.115);
+        ctx.lineTo(x + w * 0.865, y + h * 0.155);
+        ctx.stroke();
+        ctx.fillStyle = bodyColor;
+        ctx.fillRect(x + w * 0.075, y + h * 0.29, w * 0.85, h * 0.52);
+      }
+
+      function drawHeroWindows(now) {
+        const t = now * 0.00045;
+        const base = Math.min(width, height);
+        const primaryW = width < 760 ? base * 0.84 : Math.min(width * 0.44, base * 0.78);
+        const primaryH = primaryW * 0.68;
+        const primaryX = width < 760 ? width * 0.43 : width * 0.61;
+        const primaryY = width < 760 ? height * 0.24 : height * 0.18;
+
+        ctx.globalAlpha = width < 760 ? 0.28 : 0.82;
+        drawWindowChrome(primaryX, primaryY + Math.sin(t) * 6, primaryW, primaryH, "#0b55d9", "#fff4c8");
+        ctx.fillStyle = "#101326";
+        ctx.font = `800 ${Math.max(20, primaryW * 0.12)}px system-ui, sans-serif`;
+        ctx.fillText("wemu", primaryX + primaryW * 0.15, primaryY + primaryH * 0.58);
+        ctx.fillStyle = "#ff2bbd";
+        ctx.fillRect(primaryX + primaryW * 0.15, primaryY + primaryH * 0.68, primaryW * 0.42, primaryH * 0.035);
+
+        if (width >= 760) {
+          ctx.globalAlpha = 0.32;
+          drawWindowChrome(width * 0.72, height * 0.53, primaryW * 0.58, primaryH * 0.48, "#7a35ff", "#e8efed");
+          ctx.globalAlpha = 0.22;
+          drawWindowChrome(width * 0.53, height * 0.56, primaryW * 0.46, primaryH * 0.38, "#15756b", "#f6efe2");
+        }
+        ctx.globalAlpha = 1;
+      }
+
+      function draw(now) {
+        const t = now * 0.001;
+        ctx.clearRect(0, 0, width, height);
+        ctx.fillStyle = "#0f5b50";
+        ctx.fillRect(0, 0, width, height);
+        ctx.fillStyle = "#d6b44c";
+        ctx.beginPath();
+        ctx.arc(width * 0.86, height * 0.12, Math.min(width, height) * 0.18, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = "#08312d";
+        ctx.beginPath();
+        ctx.moveTo(0, height * 0.74);
+        ctx.bezierCurveTo(width * 0.26, height * 0.63, width * 0.56, height * 0.82, width, height * 0.62);
+        ctx.lineTo(width, height);
+        ctx.lineTo(0, height);
+        ctx.closePath();
+        ctx.fill();
+
+        for (let i = 0; i < 9; i += 1) {
+          const x = ((i * 173 + t * 16) % (width + 140)) - 70;
+          const y = height * (0.16 + (i % 4) * 0.12);
+          fillRoundedRect(x, y, 64, 22, 11, "rgba(255, 254, 250, 0.22)");
+        }
+
+        drawHeroWindows(now);
+
+        if (!reduceMotion.matches) {
+          raf = requestAnimationFrame(draw);
+        }
+      }
+
+      function startScene() {
+        cancelAnimationFrame(raf);
+        resize();
+        draw(performance.now());
+        if (!reduceMotion.matches) {
+          raf = requestAnimationFrame(draw);
+        }
+      }
+
+      window.addEventListener("resize", startScene);
+      reduceMotion.addEventListener("change", startScene);
+      startScene();
+    </script>
+  </body>
+</html>

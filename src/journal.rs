@@ -150,6 +150,13 @@ impl Journal {
     pub fn next_wakeup_ms(&self) -> Option<u64> {
         self.wait_until_ms
     }
+
+    pub(crate) fn is_due(&self, now_ms: u64) -> bool {
+        // A trailing wait must still be consumed once due, even when there
+        // are no further input events. An exhausted journal has no work.
+        self.wait_until_ms
+            .map_or(self.next < self.events.len(), |deadline| now_ms >= deadline)
+    }
 }
 
 impl JournalRecorder {

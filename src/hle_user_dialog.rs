@@ -29,12 +29,23 @@ fn hle_create_window_ex_a(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
 // Transfer control to the guest window procedure or timer callback.
 fn hle_dispatch_message_a(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
     let msg_ptr = arg(emu, 0);
+    if emu.memory.check_range(msg_ptr, 28, "read").is_err() {
+        emu.hle.last_error = ERROR_NOACCESS;
+        ret(emu, 0);
+        return HleResult::Retn(4);
+    }
     let hwnd = emu.memory.read_u32(msg_ptr).hle();
+    if emu.hle.window(hwnd).is_some_and(|window| window.thread != emu.current_thread_id()) {
+        emu.hle.last_error = 1400;
+        ret(emu, 0);
+        return HleResult::Retn(4);
+    }
     let msg = emu.memory.read_u32(msg_ptr + 4).hle();
     let wparam = emu.memory.read_u32(msg_ptr + 8).hle();
     let lparam = emu.memory.read_u32(msg_ptr + 12).hle();
     let (proc, callback_lparam) = dispatch_target(emu, hwnd, msg, lparam);
     let message = Message {
+        thread: 0,
         hwnd,
         msg,
         wparam,
@@ -156,6 +167,7 @@ fn translate_accelerator_impl(emu: &mut Emulator) {
     {
         let hwnd = if hwnd_arg != 0 { hwnd_arg } else { hwnd_msg };
         let message = Message {
+            thread: 0,
             hwnd,
             msg: WM_COMMAND,
             wparam: item.cmd as u32,
@@ -1411,6 +1423,7 @@ fn create_dialog_window_from_template_data(
     // to become the active UI. Keep resource-created dialogs visible by default.
     let visible = true;
     emu.hle.register_window(HleWindow {
+        thread: 0,
         hwnd,
         parent,
         id: 0,
@@ -1446,6 +1459,7 @@ fn create_dialog_window_from_template_data(
         let h = dialog_unit_y(control.cy).max(1);
         let control_kind = dialog_control_kind(&control.class_name);
         emu.hle.register_window(HleWindow {
+            thread: 0,
             hwnd: child,
             parent: hwnd,
             id: control.id,

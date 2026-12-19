@@ -466,7 +466,14 @@ fn hle_peek_message_w(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
 }
 
 fn peek_message_impl(emu: &mut Emulator, _: &HleEntry, trace_name: &str) -> HleResult {
+    emu.hle.ensure_message_queue(emu.current_thread_id());
+    if service_current_sent_message(emu) { return HleResult::Retn(20); }
     let out = arg(emu, 0);
+    if emu.memory.check_range(out, 28, "write").is_err() {
+        emu.hle.last_error = ERROR_NOACCESS;
+        ret(emu, 0);
+        return HleResult::Retn(20);
+    }
     let filter = MessageFilter::new(arg(emu, 1), arg(emu, 2), arg(emu, 3));
     let remove = arg(emu, 4);
     if !emu.hle.has_matching_message(filter) {

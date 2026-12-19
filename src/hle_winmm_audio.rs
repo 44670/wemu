@@ -233,6 +233,10 @@ fn hle_mmio_open_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let name = arg(emu, 0);
     let info = arg(emu, 1);
     let flags = arg(emu, 2);
+    if info != 0 && emu.memory.check_range(info, 72, "write").is_err() {
+        return_file_result(emu, Err(ERROR_NOACCESS), 0);
+        return HleResult::Retn(12);
+    }
     let wants_write = (flags & (MMIO_WRITE | MMIO_READWRITE | MMIO_CREATE)) != 0;
 
     if name == 0 {
@@ -262,7 +266,7 @@ fn hle_mmio_open_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
         return HleResult::Retn(12);
     }
 
-    let raw_name = emu.memory.cstr_lossy(name, 1024).unwrap_or_default();
+    let raw_name = read_file_path_a(emu, name);
     let creation = if (flags & MMIO_CREATE) != 0 { 2 } else { 3 };
     let access = if (flags & MMIO_READWRITE) != 0 {
         0xc000_0000
@@ -271,17 +275,11 @@ fn hle_mmio_open_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     } else {
         0x8000_0000
     };
-    match emu.hle.open_file_handle(&raw_name, access, creation) {
-        FileOpen::Opened(h) => {
-            mmio_write_open_info(emu, info, h, 0);
-            ret(emu, h);
-        }
-        FileOpen::Failed(_) => {
-            mmio_write_error(emu, info, MMIOERR_CANNOTOPEN);
-            ret(emu, 0);
-        }
-    }
-    HleResult::Retn(12)
+    let opened = match raw_name {
+        Ok(raw) => emu.hle.open_file_handle(&raw, access, creation),
+        Err(error) => FileOpen::Failed(error),
+    };
+    finish_file_open(emu, opened, 0, 12, VfsMutationOutput::MmioOpen { info })
 }
 
 // MMRESULT mmioClose(HMMIO hmmio, UINT flags)

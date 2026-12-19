@@ -630,8 +630,13 @@ fn map_identity_page(addr: u32) -> Result<()> {
         )));
     }
     // wasm linear memory is already one contiguous byte array. The linker
-    // keeps Rust data/stack/heap above GUEST_RAM_END, so mapping a guest page
-    // only registers it in the valid-page bitmap.
+    // keeps Rust data/stack/heap above GUEST_RAM_END. Unlike native anonymous
+    // mmap, reusing these bytes does not zero them. Initialize each newly
+    // mapped page here; map_or_update skips already registered pages, so a
+    // repeated VirtualAlloc commit preserves their contents.
+    unsafe {
+        std::ptr::write_bytes(addr as usize as *mut u8, 0, PAGE_SIZE as usize);
+    }
     Ok(())
 }
 

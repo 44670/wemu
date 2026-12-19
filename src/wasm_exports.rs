@@ -230,11 +230,17 @@ pub unsafe extern "C" fn wemu_add_file_owned(
             if data_ptr == 0 && data_len != 0 {
                 return Err(Error::Cli("null owned wasm pointer".to_string()));
             }
-            let data = Vec::from_raw_parts(
-                data_ptr as usize as *mut u8,
-                data_len as usize,
-                data_len as usize,
-            );
+            // wemu_alloc(0) returns null; even an empty Vec requires a
+            // non-null aligned pointer when constructed from raw parts.
+            let data = if data_len == 0 {
+                Vec::new()
+            } else {
+                Vec::from_raw_parts(
+                    data_ptr as usize as *mut u8,
+                    data_len as usize,
+                    data_len as usize,
+                )
+            };
             wasm.emu.hle.add_virtual_file_owned(&path, data);
             Ok(0)
         })()
@@ -264,6 +270,28 @@ pub unsafe extern "C" fn wemu_add_async_file(
             Ok(0)
         })()
     };
+    finish_i32(wasm, result)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wemu_add_vfs_metadata(
+    handle: u32,
+    path_ptr: u32,
+    path_len: u32,
+    attrs: u32,
+) -> i32 {
+    let Some(wasm) = instance_mut(handle) else {
+        return -1;
+    };
+    let result = (|| -> Result<i32> {
+        let path = read_string(path_ptr, path_len)?;
+        if !wasm.emu.hle.add_virtual_metadata(&path, attrs) {
+            return Err(Error::Cli(format!(
+                "metadata for missing VFS file {path:?}"
+            )));
+        }
+        Ok(0)
+    })();
     finish_i32(wasm, result)
 }
 
@@ -353,6 +381,56 @@ pub unsafe extern "C" fn wemu_pending_vfs_request_data_len(handle: u32) -> u32 {
     instance_mut(handle)
         .map(|wasm| wasm.emu.hle.pending_vfs_request_data().len() as u32)
         .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wemu_pending_vfs_request_target_ptr(handle: u32) -> u32 {
+    instance_mut(handle)
+        .map(|wasm| wasm.emu.hle.pending_vfs_request_target().as_ptr() as usize as u32)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wemu_pending_vfs_request_target_len(handle: u32) -> u32 {
+    instance_mut(handle)
+        .map(|wasm| wasm.emu.hle.pending_vfs_request_target().len() as u32)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wemu_pending_vfs_request_display_ptr(handle: u32) -> u32 {
+    instance_mut(handle)
+        .map(|wasm| wasm.emu.hle.pending_vfs_request_display().as_ptr() as usize as u32)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wemu_pending_vfs_request_display_len(handle: u32) -> u32 {
+    instance_mut(handle)
+        .map(|wasm| wasm.emu.hle.pending_vfs_request_display().len() as u32)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wemu_pending_vfs_request_attrs(handle: u32) -> u32 {
+    instance_mut(handle)
+        .map(|wasm| wasm.emu.hle.pending_vfs_request_attrs())
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wemu_start_vfs_request(handle: u32, request_id: u32) -> i32 {
+    let Some(wasm) = instance_mut(handle) else {
+        return -1;
+    };
+    let result = if wasm.emu.hle.start_vfs_request(request_id) {
+        Ok(0)
+    } else {
+        Err(Error::Cli(format!(
+            "VFS request {request_id} is not queued for service"
+        )))
+    };
+    finish_i32(wasm, result)
 }
 
 #[no_mangle]

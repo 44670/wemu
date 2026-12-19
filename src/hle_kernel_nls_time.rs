@@ -655,23 +655,71 @@ fn hle_lstrlen_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     HleResult::Retn(4)
 }
 
+fn uppercase_units(units: &mut [u16]) {
+    for unit in units {
+        if let Some(character) = char::from_u32(u32::from(*unit)) {
+            let mut mapped = character.to_uppercase();
+            let first = mapped.next().expect("uppercase mapping is nonempty");
+            // CharUpper is an in-place, single-WCHAR mapping. Preserve
+            // surrogates and characters requiring a multi-character expansion.
+            if mapped.next().is_none() && first.len_utf16() == 1 { *unit = first as u16; }
+        }
+    }
+}
+
 // LPSTR CharUpperA(LPSTR str_or_char)
-// Uppercase an ANSI string in place, or uppercase a low-word character value.
+// Decode ANSI into owned UTF-16, uppercase, then write the checked in-place result.
 fn hle_char_upper_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let value = arg(emu, 0);
-    if (value & 0xffff_0000) == 0 {
-        ret(emu, (value as u8).to_ascii_uppercase() as u32);
-        return HleResult::Retn(4);
-    }
-    for i in 0..4096u32 {
-        let addr = value.wrapping_add(i);
-        let byte = emu.memory.read_u8(addr).hle();
-        if byte == 0 {
-            break;
+    let result = (|| -> VfsResult<u32> {
+        let single = value >> 16 == 0;
+        let bytes = if single { vec![value as u8] } else {
+            let mut bytes = Vec::new();
+            let mut address = value;
+            loop {
+                emu.memory.check_range(address, 1, "read").map_err(|_| ERROR_NOACCESS)?;
+                let byte = emu.memory.read_u8(address).hle();
+                if byte == 0 { break; }
+                bytes.push(byte);
+                address = address.checked_add(1).ok_or(ERROR_NOACCESS)?;
+            }
+            bytes
+        };
+        let mut units = crate::text_encoding::ansi_bytes_to_utf16_lossy(&bytes);
+        uppercase_units(&mut units);
+        let mapped = crate::text_encoding::utf16_units_to_ansi_bytes_lossy(&units);
+        if single { return Ok(mapped[0] as u32); }
+        emu.memory.write_bytes_checked(value, &mapped).map_err(|_| ERROR_NOACCESS)?;
+        Ok(value)
+    })();
+    return_file_result(emu, result, 0);
+    HleResult::Retn(4)
+}
+
+// LPWSTR CharUpperW(LPWSTR str_or_char)
+// Uppercase a UTF-16 string or low-word character with no guest pointer truncation.
+fn hle_char_upper_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let value = arg(emu, 0);
+    let result = (|| -> VfsResult<u32> {
+        if value >> 16 == 0 {
+            let mut units = [value as u16]; uppercase_units(&mut units);
+            return Ok(u32::from(units[0]));
         }
-        emu.memory.write_u8(addr, byte.to_ascii_uppercase()).hle();
-    }
-    ret(emu, value);
+        let mut units = Vec::new();
+        let mut address = value;
+        loop {
+            emu.memory.check_range(address, 2, "read").map_err(|_| ERROR_NOACCESS)?;
+            let unit = emu.memory.read_u16(address).hle();
+            if unit == 0 { break; }
+            units.push(unit);
+            address = address.checked_add(2).ok_or(ERROR_NOACCESS)?;
+        }
+        uppercase_units(&mut units);
+        let bytes: Vec<_> = units.into_iter().flat_map(u16::to_le_bytes).collect();
+        emu.memory.write_bytes_checked(value, &bytes).map_err(|_| ERROR_NOACCESS)?;
+        Ok(value)
+    })();
+    return_file_result(emu, result, 0);
     HleResult::Retn(4)
 }
 

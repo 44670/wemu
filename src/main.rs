@@ -230,6 +230,8 @@ fn main() {
 
     match Emulator::run_config(&cfg) {
         Ok((stop, emu)) => {
+            // Expose captured guest console output for CLI runs and PE regressions.
+            print!("{}", emu.hle.output());
             println!(
                 "wemu stopped: {:?}, insns={}, eip={:08x} eax={:08x} ecx={:08x} edx={:08x} ebx={:08x} esp={:08x} ebp={:08x} esi={:08x} edi={:08x}",
                 stop,

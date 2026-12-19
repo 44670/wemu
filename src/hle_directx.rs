@@ -823,6 +823,7 @@ mod directx_tests {
         visible: bool,
     ) -> HleWindow {
         HleWindow {
+            thread: 0,
             hwnd,
             parent,
             id: hwnd,

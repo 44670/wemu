@@ -1,9 +1,9 @@
 // void ExitProcess(UINT code)
-// Stop the emulator with the process exit code.
+// Terminate other threads, execute process cleanup and publish the exit code.
 fn hle_exit_process(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let code = arg(emu, 0);
     ret(emu, 0);
-    emu.stopped = Some(StopReason::ExitProcess(code));
+    begin_process_exit(emu, code);
     HleResult::Retn(4)
 }
 
@@ -15,11 +15,10 @@ fn hle_win_exec(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // void ExitThread(DWORD code)
-// Treat the main guest thread exit as process termination.
+// Exit only this guest thread; the final thread also terminates the process.
 fn hle_exit_thread(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let code = arg(emu, 0);
-    ret(emu, 0);
-    emu.stopped = Some(StopReason::ExitProcess(code));
+    begin_thread_exit(emu, code);
     HleResult::Retn(4)
 }
 
@@ -36,14 +35,19 @@ fn hle_get_exit_code_process(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // BOOL GetExitCodeThread(HANDLE thread, DWORD *exit_code)
-// Report fake worker threads as still active.
+// Write the tracked exit code, or STILL_ACTIVE while the thread is alive.
 fn hle_get_exit_code_thread(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    const STILL_ACTIVE: u32 = 259;
     let out = arg(emu, 1);
-    if out != 0 {
-        emu.memory.write_u32(out, STILL_ACTIVE).hle();
-    }
-    ret(emu, 1);
+    let result = (|| -> VfsResult<u32> {
+        let object = kernel_handle(emu, arg(emu, 0))?;
+        let ObjectKind::Thread { exit_code, .. } = object.borrow().kind else { return Err(6); };
+        let code = exit_code.unwrap_or(259);
+        emu.memory
+            .write_u32_checked(out, code)
+            .map_err(|_| ERROR_NOACCESS)?;
+        Ok(1)
+    })();
+    return_file_result(emu, result, 0);
     HleResult::Retn(8)
 }
 
@@ -76,9 +80,15 @@ fn hle_debug_break(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // BOOL DisableThreadLibraryCalls(HMODULE module)
-// Report success because HLE DLL thread attach/detach callbacks are absent.
+// Suppress DLL thread notifications when the module does not require static TLS.
 fn hle_disable_thread_library_calls(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    ret(emu, 1);
+    let handle = arg(emu, 0);
+    let result = if let Some(module) = emu.hle.loader.modules.iter_mut().find(|module| module.base == handle && module.dll) {
+        if module.tls.is_some() { Err(87) }
+        else { module.thread_calls = false; Ok(1) }
+    } else if emu.hle.hle_runtime_module_for_handle(handle).is_some() { Ok(1) }
+    else { Err(6) };
+    return_file_result(emu, result, 0);
     HleResult::Retn(4)
 }
 
@@ -191,242 +201,192 @@ fn hle_get_environment_variable_w(emu: &mut Emulator, _: &HleEntry) -> HleResult
     HleResult::Retn(12)
 }
 
+// PE32 TEB offsets are fixed by the Windows ABI (winternl.h TlsSlots and
+// TlsExpansionSlots). Guest memory is authoritative, including direct accesses.
+fn dynamic_tls_slot(emu: &mut Emulator, index: usize, allocate: bool) -> VfsResult<Option<u32>> {
+    let thread = emu.current_hle_task;
+    let teb = emu.hle_tasks[thread].teb;
+    assert_ne!(teb, 0, "executing TLS API without a TEB");
+    if index < 64 { return Ok(Some(teb + 0xe10 + index as u32 * 4)); }
+    let mut expansion = loader_read_u32(&emu.memory, teb + 0xf94).map_err(|_| ERROR_NOACCESS)?;
+    if expansion == 0 && allocate {
+        expansion = emu.hle.alloc_private(&mut emu.memory, 1024 * 4, PagePerm::READ | PagePerm::WRITE).map_err(|_| 8u32)?;
+        emu.memory.memset(expansion, 0, 1024 * 4).hle();
+        emu.hle_tasks[thread].dynamic_tls_expansion = expansion;
+        emu.memory.write_u32_checked(teb + 0xf94, expansion).hle();
+    }
+    if expansion == 0 { Ok(None) }
+    else { expansion.checked_add((index as u32 - 64) * 4).map(Some).ok_or(ERROR_NOACCESS) }
+}
+
 // DWORD TlsAlloc(void)
-// Allocate a fake TLS slot initialized to zero.
+// Allocate a process-wide index whose value starts at zero in every thread.
 fn hle_tls_alloc(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let idx = emu.hle.tls_slots.len();
-    emu.hle.tls_slots.push(0);
-    ret(emu, idx as u32);
+    let index = emu.hle.tls_allocated.iter().position(|allocated| !allocated)
+        .unwrap_or(emu.hle.tls_allocated.len());
+    if index == 1088 {
+        emu.hle.last_error = 8; // ERROR_NOT_ENOUGH_MEMORY
+        ret(emu, u32::MAX);
+    } else {
+        if index == emu.hle.tls_allocated.len() {
+            emu.hle.tls_allocated.push(true);
+        } else {
+            emu.hle.tls_allocated[index] = true;
+        }
+        ret(emu, index as u32);
+    }
     HleResult::Retn(0)
 }
 
 // BOOL TlsFree(DWORD slot)
-// Clear a fake TLS slot if it exists.
+// Release an allocated index and discard all thread values before it is reused.
 fn hle_tls_free(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    ret(emu, 1);
+    let index = arg(emu, 0) as usize;
+    if emu.hle.tls_allocated.get(index) == Some(&true) {
+        emu.hle.tls_allocated[index] = false;
+        for thread in 0..emu.hle_tasks.len() {
+            if emu.hle_tasks[thread].exit_code.is_none() {
+                emu.with_thread_context(thread, |emu| {
+                    if let Some(address) = dynamic_tls_slot(emu, index, false).hle() {
+                        emu.memory.write_u32_checked(address, 0).hle();
+                    }
+                });
+            }
+        }
+        ret(emu, 1);
+    } else {
+        emu.hle.last_error = 87; // ERROR_INVALID_PARAMETER
+        ret(emu, 0);
+    }
     HleResult::Retn(4)
 }
 
 // LPVOID TlsGetValue(DWORD slot)
-// Return the stored fake TLS value or zero.
+// Read this thread's value and distinguish a valid null value from failure.
 fn hle_tls_get_value(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let idx = arg(emu, 0) as usize;
-    ret(emu, emu.hle.tls_slots.get(idx).copied().unwrap_or(0));
+    if emu.hle.tls_allocated.get(idx) == Some(&true) {
+        emu.hle.last_error = 0;
+        let result = dynamic_tls_slot(emu, idx, false).and_then(|address| {
+            address.map_or(Ok(0), |address| loader_read_u32(&emu.memory, address).map_err(|_| ERROR_NOACCESS))
+        });
+        return_file_result(emu, result, 0);
+    } else {
+        emu.hle.last_error = 87;
+        ret(emu, 0);
+    }
     HleResult::Retn(4)
 }
 
 // BOOL TlsSetValue(DWORD slot, LPVOID value)
-// Store a fake TLS value for the requested slot.
+// Store a value in this thread only, rejecting unallocated indices.
 fn hle_tls_set_value(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let idx = arg(emu, 0) as usize;
     let value = arg(emu, 1);
-    if idx >= emu.hle.tls_slots.len() {
-        emu.hle.tls_slots.resize(idx + 1, 0);
+    if emu.hle.tls_allocated.get(idx) != Some(&true) {
+        emu.hle.last_error = 87;
+        ret(emu, 0);
+        return HleResult::Retn(8);
     }
-    emu.hle.tls_slots[idx] = value;
-    ret(emu, 1);
+    let result = dynamic_tls_slot(emu, idx, true).and_then(|address| {
+        emu.memory.write_u32_checked(address.expect("allocated TLS slot"), value).map(|()| 1).map_err(|_| ERROR_NOACCESS)
+    });
+    return_file_result(emu, result, 0);
     HleResult::Retn(8)
 }
 
 // DWORD FlsAlloc(PFLS_CALLBACK_FUNCTION callback)
-// Allocate a fake FLS slot; callback teardown is not observable yet.
+// Allocate a process-wide FLS index with a per-thread value and optional cleanup.
 fn hle_fls_alloc(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let idx = emu.hle.tls_slots.len();
-    emu.hle.tls_slots.push(0);
-    ret(emu, idx as u32);
+    let index = emu.hle.fls_callbacks.iter().position(Option::is_none)
+        .unwrap_or(emu.hle.fls_callbacks.len());
+    if index == 128 {
+        emu.hle.last_error = 8;
+        ret(emu, u32::MAX);
+    } else {
+        let callback = arg(emu, 0);
+        if index == emu.hle.fls_callbacks.len() { emu.hle.fls_callbacks.push(Some(callback)); }
+        else { emu.hle.fls_callbacks[index] = Some(callback); }
+        ret(emu, index as u32);
+    }
     HleResult::Retn(4)
 }
 
 // BOOL FlsFree(DWORD slot)
-// Clear a fake FLS slot if it exists.
+// Clear the key in every thread and execute cleanup callbacks before returning.
 fn hle_fls_free(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let idx = arg(emu, 0) as usize;
-    if let Some(slot) = emu.hle.tls_slots.get_mut(idx) {
-        *slot = 0;
+    let index = arg(emu, 0) as usize;
+    let callback = emu.hle.fls_callbacks.get_mut(index).and_then(Option::take);
+    let Some(callback) = callback else {
+        emu.hle.last_error = 87;
+        ret(emu, 0);
+        return HleResult::Retn(4);
+    };
+    let mut calls = Vec::new();
+    for thread in 0..emu.hle_tasks.len() {
+        if emu.hle_tasks[thread].exit_code.is_some() { continue; }
+        let value = emu.with_thread_context(thread, |emu| {
+            emu.hle.fls_slots.get_mut(index).map(std::mem::take).unwrap_or(0)
+        });
+        if value != 0 && callback != 0 { calls.push(RuntimeCall::new(callback, vec![value])); }
     }
     ret(emu, 1);
+    if !calls.is_empty() {
+        emu.complete_current_wait(1, 4, "FlsFree callbacks").hle();
+        start_runtime_callbacks(emu, calls, RuntimeFinish::Resume);
+    }
     HleResult::Retn(4)
 }
 
 // LPVOID FlsGetValue(DWORD slot)
-// Return the stored fake FLS value or zero.
+// Read the calling thread's FLS value, distinguishing an invalid key from null.
 fn hle_fls_get_value(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let idx = arg(emu, 0) as usize;
-    ret(emu, emu.hle.tls_slots.get(idx).copied().unwrap_or(0));
+    if emu.hle.fls_callbacks.get(idx).is_some_and(Option::is_some) {
+        emu.hle.last_error = 0;
+        ret(emu, emu.hle.fls_slots.get(idx).copied().unwrap_or(0));
+    } else {
+        emu.hle.last_error = 87;
+        ret(emu, 0);
+    }
     HleResult::Retn(4)
 }
 
 // BOOL FlsSetValue(DWORD slot, LPVOID value)
-// Store a fake FLS value for the requested slot.
+// Store a value for this thread under a valid process-wide FLS key.
 fn hle_fls_set_value(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let idx = arg(emu, 0) as usize;
     let value = arg(emu, 1);
-    if idx >= emu.hle.tls_slots.len() {
-        emu.hle.tls_slots.resize(idx + 1, 0);
+    if !emu.hle.fls_callbacks.get(idx).is_some_and(Option::is_some) {
+        emu.hle.last_error = 87;
+        ret(emu, 0);
+        return HleResult::Retn(8);
     }
-    emu.hle.tls_slots[idx] = value;
+    if idx >= emu.hle.fls_slots.len() {
+        emu.hle.fls_slots.resize(idx + 1, 0);
+    }
+    emu.hle.fls_slots[idx] = value;
     ret(emu, 1);
     HleResult::Retn(8)
 }
 
 // HANDLE CreateThread(void *sec, SIZE_T stack, LPTHREAD_START_ROUTINE start, void *arg, DWORD flags, DWORD *tid)
-// Return a fake worker-thread handle; guest thread scheduling is not active yet.
+// Allocate a guest stack/context and create a runnable or initially suspended thread.
 fn hle_create_thread(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let stack_size = arg(emu, 1);
+    let entry = arg(emu, 2);
+    let parameter = arg(emu, 3);
+    let flags = arg(emu, 4);
     let tid_out = arg(emu, 5);
-    let handle = emu.hle.alloc_handle(Handle::Thread);
-    if tid_out != 0 {
-        emu.memory.write_u32(tid_out, handle).hle();
-    }
-    ret(emu, handle);
+    let result = create_thread_handle(emu, entry, parameter, stack_size, flags, tid_out, false);
+    return_file_result(emu, result, 0);
     HleResult::Retn(24)
-}
-
-// HANDLE CreateEventA(void *sec, BOOL manual, BOOL initial, LPCSTR name)
-// Create or open a named fake event handle without kernel wait state.
-fn hle_create_event_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let name = emu.memory.cstr_lossy(arg(emu, 3), 256).unwrap_or_default();
-    let handle = create_event_impl(emu, &name);
-    ret(emu, handle);
-    HleResult::Retn(16)
-}
-
-// HANDLE CreateEventW(void *sec, BOOL manual, BOOL initial, LPCWSTR name)
-// Create or open a named fake event handle without kernel wait state.
-fn hle_create_event_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let name = emu
-        .memory
-        .utf16z_lossy(arg(emu, 3), 256)
-        .unwrap_or_default();
-    let handle = create_event_impl(emu, &name);
-    ret(emu, handle);
-    HleResult::Retn(16)
-}
-
-// HANDLE OpenEventA(DWORD access, BOOL inherit, LPCSTR name)
-// Open an existing named fake event, failing when no such event exists.
-fn hle_open_event_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let name = emu.memory.cstr_lossy(arg(emu, 2), 256).unwrap_or_default();
-    let handle = open_event_impl(emu, &name);
-    ret(emu, handle);
-    HleResult::Retn(12)
-}
-
-// HANDLE OpenEventW(DWORD access, BOOL inherit, LPCWSTR name)
-// Open an existing named fake event, failing when no such event exists.
-fn hle_open_event_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let name = emu
-        .memory
-        .utf16z_lossy(arg(emu, 2), 256)
-        .unwrap_or_default();
-    let handle = open_event_impl(emu, &name);
-    ret(emu, handle);
-    HleResult::Retn(12)
-}
-
-fn create_event_impl(emu: &mut Emulator, name: &str) -> u32 {
-    if let Some(key) = kernel_object_key(name) {
-        if emu.hle.named_kernel_objects.contains_key(&key) {
-            emu.hle.last_error = 183;
-            trace_fs!("CreateEvent name={name:?} -> existing");
-        } else {
-            emu.hle
-                .named_kernel_objects
-                .insert(key, NamedKernelObject::Event);
-            emu.hle.last_error = 0;
-            trace_fs!("CreateEvent name={name:?} -> created");
-        }
-    } else {
-        emu.hle.last_error = 0;
-    }
-    emu.hle.alloc_handle(Handle::Event)
-}
-
-fn open_event_impl(emu: &mut Emulator, name: &str) -> u32 {
-    let Some(key) = kernel_object_key(name) else {
-        emu.hle.last_error = 87;
-        trace_fs!("OpenEvent name={name:?} -> invalid");
-        return 0;
-    };
-    match emu.hle.named_kernel_objects.get(&key) {
-        Some(NamedKernelObject::Event) => {
-            emu.hle.last_error = 0;
-            let handle = emu.hle.alloc_handle(Handle::Event);
-            trace_fs!("OpenEvent name={name:?} -> {handle:08x}");
-            handle
-        }
-        Some(NamedKernelObject::FileMapping(_)) => {
-            emu.hle.last_error = 6;
-            trace_fs!("OpenEvent name={name:?} -> wrong object type");
-            0
-        }
-        None => {
-            emu.hle.last_error = 2;
-            trace_fs!("OpenEvent name={name:?} -> missing");
-            0
-        }
-    }
-}
-
-// HANDLE CreateMutexA(void *sec, BOOL owner, LPCSTR name)
-// Allocate a fake mutex handle for single-threaded immediate waits.
-fn hle_create_mutex_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let h = emu.hle.alloc_handle(Handle::Mutex);
-    ret(emu, h);
-    HleResult::Retn(12)
-}
-
-// HANDLE CreateMutexW(void *sec, BOOL owner, LPCWSTR name)
-// Allocate a fake mutex handle for single-threaded immediate waits.
-fn hle_create_mutex_w(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
-    hle_create_mutex_a(emu, entry)
-}
-
-// HANDLE CreateSemaphoreA(void *sec, LONG initial, LONG max, LPCSTR name)
-// Allocate a fake semaphore handle for single-threaded immediate waits.
-fn hle_create_semaphore_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let h = emu.hle.alloc_handle(Handle::Semaphore);
-    ret(emu, h);
-    HleResult::Retn(16)
-}
-
-// HANDLE CreateSemaphoreW(void *sec, LONG initial, LONG max, LPCWSTR name)
-// Allocate a fake semaphore handle for single-threaded immediate waits.
-fn hle_create_semaphore_w(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
-    hle_create_semaphore_a(emu, entry)
-}
-
-// DWORD WaitForSingleObject(HANDLE h, DWORD ms)
-// Return WAIT_OBJECT_0 immediately for fake synchronization.
-fn hle_wait_for_single_object(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    if arg(emu, 1) != 0 {
-        flush_gdi_present_if_pending(emu).hle();
-    }
-    ret(emu, 0);
-    HleResult::Retn(8)
-}
-
-// BOOL ReleaseMutex(HANDLE mutex)
-// Treat fake single-threaded mutexes as always releasable.
-fn hle_release_mutex(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    ret(emu, 1);
-    HleResult::Retn(4)
-}
-
-// BOOL ReleaseSemaphore(HANDLE sem, LONG release, LPLONG previous)
-// Treat fake semaphores as released and optionally report count one.
-fn hle_release_semaphore(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let previous = arg(emu, 2);
-    if previous != 0 {
-        emu.memory.write_u32(previous, 1).hle();
-    }
-    ret(emu, 1);
-    HleResult::Retn(12)
 }
 
 fn live_sleep_wait(emu: &mut Emulator, ms: u32, arg_bytes: u32) -> HleResult {
     let target = emu.delay_target(ms);
     HleResult::Wait(HleWaitState::Timeout {
-        until_ms: target.until_ms(emu.guest_time_ms),
+        until_ms: if ms == u32::MAX { u64::MAX } else { target.until_ms(emu.guest_time_ms) },
         not_before_frame: target.eligible_frame(emu.current_scheduler_frame()),
         ret_value: 0,
         arg_bytes,
@@ -434,32 +394,65 @@ fn live_sleep_wait(emu: &mut Emulator, ms: u32, arg_bytes: u32) -> HleResult {
 }
 
 // void Sleep(DWORD ms)
-// Park live frontends until timeout, including Sleep(0) as a frame-yield.
+// Yield ready guest work for zero delay; park positive sleeps until their deadline.
 fn hle_sleep(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let ms = arg(emu, 0);
+    if ms == 0 {
+        flush_gdi_present_if_pending(emu).hle();
+        emu.request_thread_yield();
+        ret(emu, 0);
+        return HleResult::Retn(4);
+    }
     if emu.has_live_frontend() {
         return live_sleep_wait(emu, ms, 4);
     }
     flush_gdi_present_if_pending(emu).hle();
-    ret(emu, 0);
-    HleResult::Retn(4)
+    emu.refresh_guest_time();
+    HleResult::Wait(HleWaitState::Timeout {
+        until_ms: if ms == u32::MAX {
+            u64::MAX
+        } else {
+            emu.guest_time_ms.saturating_add(u64::from(ms))
+        },
+        not_before_frame: 0,
+        ret_value: 0,
+        arg_bytes: 4,
+    })
 }
 
 // DWORD SleepEx(DWORD ms, BOOL alertable)
-// Park live frontends until timeout, including zero-delay waits as frame-yields.
+// Share non-alertable sleep/yield behavior and explicitly reject APC delivery.
 fn hle_sleep_ex(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let ms = arg(emu, 0);
+    if arg(emu, 1) != 0 {
+        emu.hle.last_error = 120;
+        ret(emu, u32::MAX);
+        return HleResult::Retn(8);
+    }
+    if ms == 0 {
+        flush_gdi_present_if_pending(emu).hle();
+        emu.request_thread_yield();
+        ret(emu, 0);
+        return HleResult::Retn(8);
+    }
     if emu.has_live_frontend() {
         return live_sleep_wait(emu, ms, 8);
     }
     flush_gdi_present_if_pending(emu).hle();
-    ret(emu, 0);
-    HleResult::Retn(8)
+    emu.refresh_guest_time();
+    HleResult::Wait(HleWaitState::Timeout {
+        until_ms: if ms == u32::MAX { u64::MAX } else { emu.guest_time_ms.saturating_add(u64::from(ms)) },
+        not_before_frame: 0,
+        ret_value: 0,
+        arg_bytes: 8,
+    })
 }
 
 // BOOL WaitMessage(void)
 // Cooperatively wait until the thread message queue has input or app messages.
 fn hle_wait_message(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    emu.hle.ensure_message_queue(emu.current_thread_id());
+    if service_current_sent_message(emu) { return HleResult::Retn(0); }
     if !emu.hle.has_messages() {
         emu.poll_frontend_events_no_timers().hle();
         if emu.stopped.is_some() {
@@ -468,7 +461,8 @@ fn hle_wait_message(emu: &mut Emulator, _: &HleEntry) -> HleResult {
         }
     }
 
-    if emu.hle.has_messages() {
+    if emu.hle.has_new_thread_messages(emu.current_thread_id()) {
+        emu.hle.acknowledge_message_queue(0x1dff);
         ret(emu, 1);
         return HleResult::Retn(0);
     }
@@ -620,9 +614,9 @@ fn hle_get_current_thread(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // DWORD GetCurrentThreadId(void)
-// Return a stable nonzero thread id for the single emulated thread.
+// Return the identity of the current guest thread.
 fn hle_get_current_thread_id(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    ret(emu, HLE_THREAD_ID);
+    ret(emu, emu.current_thread_id());
     HleResult::Retn(0)
 }
 
@@ -666,18 +660,6 @@ fn hle_create_process_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     HleResult::Retn(40)
 }
 
-// BOOL DuplicateHandle(HANDLE src_proc, HANDLE src, HANDLE dst_proc, HANDLE *dst, DWORD access, BOOL inherit, DWORD options)
-// Duplicate simple pseudo handles by returning the same guest handle value.
-fn hle_duplicate_handle(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let src = arg(emu, 1);
-    let dst = arg(emu, 3);
-    if dst != 0 {
-        emu.memory.write_u32(dst, src).hle();
-    }
-    ret(emu, 1);
-    HleResult::Retn(28)
-}
-
 // BOOL GetThreadContext(HANDLE thread, CONTEXT *context)
 // Report no real thread context for fake worker threads.
 fn hle_get_thread_context(emu: &mut Emulator, _: &HleEntry) -> HleResult {
@@ -691,44 +673,6 @@ fn hle_get_thread_context(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 fn hle_nt_set_information_thread(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     ret(emu, 0);
     HleResult::Retn(16)
-}
-
-// BOOL ResetEvent(HANDLE event)
-// Accept reset for fake event handles.
-fn hle_reset_event(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    ret(emu, 1);
-    HleResult::Retn(4)
-}
-
-// BOOL InitializeCriticalSectionAndSpinCount(CRITICAL_SECTION *cs, DWORD spin)
-// Accept critical-section initialization in the single-threaded runtime.
-fn hle_initialize_critical_section_and_spin_count(
-    emu: &mut Emulator,
-    _: &HleEntry,
-) -> HleResult {
-    initialize_critical_section_memory(emu, arg(emu, 0), arg(emu, 1));
-    ret(emu, 1);
-    HleResult::Retn(8)
-}
-
-// BOOL InitializeCriticalSectionEx(CRITICAL_SECTION *cs, DWORD spin, DWORD flags)
-// Initialize the guest structure and ignore debug-info/spin flags.
-fn hle_initialize_critical_section_ex(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    initialize_critical_section_memory(emu, arg(emu, 0), arg(emu, 1));
-    ret(emu, 1);
-    HleResult::Retn(12)
-}
-
-fn initialize_critical_section_memory(emu: &mut Emulator, cs: u32, spin: u32) {
-    if cs == 0 {
-        return;
-    }
-    emu.memory.write_u32(cs, 0).hle();
-    emu.memory.write_u32(cs + 4, 0xffff_ffff).hle();
-    emu.memory.write_u32(cs + 8, 0).hle();
-    emu.memory.write_u32(cs + 12, 0).hle();
-    emu.memory.write_u32(cs + 16, 0).hle();
-    emu.memory.write_u32(cs + 20, spin).hle();
 }
 
 // void InitializeSListHead(SLIST_HEADER *head)
@@ -977,13 +921,18 @@ fn hle_get_user_name_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // DWORD GetWindowThreadProcessId(HWND hwnd, DWORD *pid)
-// Return the single emulated GUI thread and process identifiers.
+// Return the window's owning thread and process, validating the optional output.
 fn hle_get_window_thread_process_id(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let hwnd = arg(emu, 0);
     let pid_out = arg(emu, 1);
-    if pid_out != 0 {
-        emu.memory.write_u32(pid_out, 1).hle();
-    }
-    ret(emu, 1);
+    let result = (|| -> VfsResult<u32> {
+        let thread = emu.hle.window(hwnd).ok_or(1400u32)?.thread;
+        if pid_out != 0 {
+            emu.memory.write_u32_checked(pid_out, 1).map_err(|_| ERROR_NOACCESS)?;
+        }
+        Ok(thread)
+    })();
+    return_file_result(emu, result, 0);
     HleResult::Retn(8)
 }
 

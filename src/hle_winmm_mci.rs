@@ -26,6 +26,7 @@ fn hle_mci_send_string_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     // With no sound backend, completing MIDI instantly creates a tight playlist loop.
     if hwnd_callback != 0 && mci_should_complete_notify(&lower) {
         let message = Message {
+            thread: 0,
             hwnd: hwnd_callback,
             msg: MM_MCINOTIFY,
             wparam: MCI_NOTIFY_SUCCESSFUL,

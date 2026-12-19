@@ -34,29 +34,36 @@ fn win_protect_to_perm(protect: u32) -> PagePerm {
     }
 }
 
-fn write_find_data_a(emu: &mut Emulator, out: u32, entry: &FindEntry) {
-    if out == 0 {
-        return;
-    }
-    emu.memory.memset(out, 0, 320).hle();
-    emu.memory.write_u32(out, entry.attrs).hle();
-    emu.memory.write_u32(out + 28, (entry.size >> 32) as u32).hle();
-    emu.memory.write_u32(out + 32, entry.size as u32).hle();
-    emu.memory.write_cstr(out + 44, &entry.name, 260).hle();
+fn write_find_data_a(emu: &mut Emulator, out: u32, entry: &FindEntry) -> VfsResult<()> {
+    let mut bytes = [0; 320];
+    pack_find_header(&mut bytes, entry);
+    let name = crate::text_encoding::string_to_ansi_bytes_lossy(&entry.name);
+    let len = name.len().min(259);
+    bytes[44..44 + len].copy_from_slice(&name[..len]);
+    emu.memory
+        .write_bytes_checked(out, &bytes)
+        .map_err(|_| ERROR_NOACCESS)
 }
 
-fn write_find_data_w(emu: &mut Emulator, out: u32, entry: &FindEntry) {
-    if out == 0 {
-        return;
+fn write_find_data_w(emu: &mut Emulator, out: u32, entry: &FindEntry) -> VfsResult<()> {
+    let mut bytes = [0; 592];
+    pack_find_header(&mut bytes, entry);
+    for (index, unit) in entry.name.encode_utf16().take(259).enumerate() {
+        bytes[44 + index * 2..46 + index * 2].copy_from_slice(&unit.to_le_bytes());
     }
-    emu.memory.memset(out, 0, 592).hle();
-    emu.memory.write_u32(out, entry.attrs).hle();
-    emu.memory.write_u32(out + 28, (entry.size >> 32) as u32).hle();
-    emu.memory.write_u32(out + 32, entry.size as u32).hle();
-    emu.memory.write_utf16z(out + 44, &entry.name, 260).hle();
+    emu.memory
+        .write_bytes_checked(out, &bytes)
+        .map_err(|_| ERROR_NOACCESS)
 }
 
-
+fn pack_find_header(bytes: &mut [u8], entry: &FindEntry) {
+    bytes[..4].copy_from_slice(&entry.attrs.to_le_bytes());
+    for offset in [4, 12, 20] {
+        bytes[offset..offset + 8].copy_from_slice(&DEFAULT_FILETIME.to_le_bytes());
+    }
+    bytes[28..32].copy_from_slice(&((entry.size >> 32) as u32).to_le_bytes());
+    bytes[32..36].copy_from_slice(&(entry.size as u32).to_le_bytes());
+}
 
 // DWORD GetLastError(void)
 // Return the current HLE last-error value.
@@ -216,6 +223,7 @@ fn edit_text_changed(emu: &mut Emulator, hwnd: u32) {
     render_hle_windows(emu);
     if parent != 0 {
         let message = Message {
+            thread: 0,
             hwnd: parent,
             msg: WM_COMMAND,
             wparam: id | (EN_CHANGE << 16),
@@ -895,6 +903,7 @@ mod tests {
 
     fn register_test_window(emu: &mut Emulator, hwnd: u32, parent: u32, proc: u32) {
         emu.hle.register_window(HleWindow {
+            thread: 0,
             hwnd,
             parent,
             id: 0,
@@ -925,6 +934,7 @@ mod tests {
 
     fn test_message(hwnd: u32, msg: u32, wparam: u32) -> Message {
         Message {
+            thread: 0,
             hwnd,
             msg,
             wparam,
@@ -1355,6 +1365,7 @@ mod tests {
         prepare_hle_stack(&mut emu);
         register_test_window(&mut emu, 0x0002_0001, 0, 0x0040_1000);
         emu.hle.register_window(HleWindow {
+            thread: 0,
             hwnd: 0x0002_0005,
             parent: 0x0002_0001,
             id: 42,
@@ -1436,6 +1447,7 @@ mod tests {
         prepare_hle_stack(&mut emu);
         register_test_window(&mut emu, 0x0002_0001, 0, 0x0040_1000);
         emu.hle.app_messages.push(Message {
+            thread: 0,
             hwnd: 0x0002_0001,
             msg: 0x000f,
             wparam: 0,

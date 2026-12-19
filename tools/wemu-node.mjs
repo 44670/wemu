@@ -19,6 +19,7 @@ function usage() {
       "       [--wasm target/wasm32-unknown-unknown/release/wemu.wasm]",
       "       [--mount C=/host/dir] [--file C:\\\\path=host/file]",
       "       [--async-vfs] [--max-insns N] [--frontend-fps N] [--screenshot out.png]",
+      "       [--vfs-delay-first-ms N] (async storage diagnostic)",
       "       [--no-screenshot]",
       "       [--snapshot-json out.json]",
       "       [--trace fs,gdi,ddraw,alloc]",
@@ -34,6 +35,7 @@ function parseArgs(argv) {
     mounts: [],
     files: [],
     asyncVfs: false,
+    vfsDelayFirstMs: 0,
     maxInsns: 1_000_000,
     screenshot: "/tmp/wemu-wasm.png",
     snapshotJson: "",
@@ -73,6 +75,9 @@ function parseArgs(argv) {
         break;
       case "--async-vfs":
         cfg.asyncVfs = true;
+        break;
+      case "--vfs-delay-first-ms":
+        cfg.vfsDelayFirstMs = parseCount(next(), arg);
         break;
       case "--max-insns":
         cfg.maxInsns = parseCount(next(), arg);
@@ -188,14 +193,15 @@ function inferGuestExe(cfg) {
   return `C:\\${path.basename(exe)}`;
 }
 
-function listFiles(root) {
-  const out = [];
+function listMountEntries(root) {
+  const out = [root];
   const pending = [root];
   while (pending.length) {
     const current = pending.pop();
     for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
       const full = path.join(current, entry.name);
       if (entry.isDirectory()) {
+        out.push(full);
         pending.push(full);
       } else if (entry.isFile()) {
         out.push(full);
@@ -237,6 +243,98 @@ function runResultName(code) {
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+// This adapter only executes Rust-issued byte/record operations. Rust owns
+// path normalization, creation dispositions, attributes, and collision checks.
+export class NodeVfsStore {
+  constructor({ readFile = fs.readFileSync } = {}) {
+    this.readFile = readFile;
+    this.files = new Map();
+    this.overlay = new Map();
+    this.nodes = new Map();
+  }
+
+  bytes(key) {
+    if (this.overlay.has(key)) return this.overlay.get(key);
+    return this.files.has(key) ? new Uint8Array(this.readFile(this.files.get(key))) : null;
+  }
+
+  execute(request) {
+    const { kind, path: key, target, display, attrs, offset, len, data } = request;
+    const requiredBytes = () => {
+      const bytes = this.bytes(key);
+      if (bytes === null) throw Object.assign(new Error("missing storage entry"), { code: "ENOENT" });
+      return bytes;
+    };
+    const record = { display, attrs };
+    switch (kind) {
+      case 1: {
+        const bytes = requiredBytes().slice(offset, offset + len);
+        return { transferred: bytes.length, data: bytes };
+      }
+      case 2: {
+        const source = requiredBytes();
+        const end = offset + data.length;
+        const bytes = new Uint8Array(Math.max(source.length, end));
+        bytes.set(source);
+        bytes.set(data, offset);
+        this.overlay.set(key, bytes);
+        this.nodes.set(key, record);
+        return { transferred: data.length };
+      }
+      case 3:
+        this.overlay.set(key, new Uint8Array(0));
+        this.nodes.set(key, record);
+        break;
+      case 4: {
+        const source = requiredBytes();
+        const bytes = new Uint8Array(offset);
+        bytes.set(source.subarray(0, offset));
+        this.overlay.set(key, bytes);
+        this.nodes.set(key, record);
+        break;
+      }
+      case 5: {
+        const bytes = requiredBytes().slice();
+        this.overlay.set(target, bytes);
+        this.nodes.set(target, record);
+        if (target !== key) {
+          this.overlay.set(key, null);
+          this.nodes.set(key, null);
+        }
+        break;
+      }
+      case 6:
+        requiredBytes();
+        this.overlay.set(key, null);
+        this.nodes.set(key, null);
+        break;
+      case 7:
+      case 9:
+        this.nodes.set(key, record);
+        break;
+      case 8:
+        this.nodes.set(key, null);
+        break;
+      default:
+        throw Object.assign(new Error("unsupported storage request"), { code: "ENOTSUP" });
+    }
+    return { transferred: 0 };
+  }
+}
+
+export function serviceNodeVfsRequest(request, store, complete) {
+  let reply;
+  let status = 0;
+  try {
+    reply = store.execute(request);
+  } catch (error) {
+    status = { ENOENT: 2, ENOTDIR: 3, EACCES: 5, EPERM: 5, ENOSPC: 112, ENOTSUP: 50 }[error.code]
+      || (error instanceof RangeError ? 8 : 31);
+    reply = { transferred: 0 };
+  }
+  complete(request.id, status, reply.transferred, reply.data || new Uint8Array(0));
+}
 
 async function main() {
   const cfg = parseArgs(process.argv.slice(2));
@@ -309,13 +407,18 @@ async function main() {
   const addFile = (guest, host) => {
     const data = fs.readFileSync(host);
     withString(guest, (pathPtr, pathLen) => {
-      withBytes(data, (dataPtr, dataLen) => {
-        check(e.wemu_add_file(handle, pathPtr, pathLen, dataPtr, dataLen), `add ${guest}`);
-      });
+      const dataPtr = e.wemu_alloc(data.length);
+      if (!dataPtr && data.length) throw new Error(`wemu_alloc(${data.length}) failed`);
+      new Uint8Array(e.memory.buffer, dataPtr, data.length).set(data);
+      // Transfer this allocation to Rust, avoiding a second full file copy in
+      // the fixed wasm heap. Rust owns and frees it after the call.
+      check(e.wemu_add_file_owned(handle, pathPtr, pathLen, dataPtr, data.length), `add ${guest}`);
     });
   };
-  const vfsFiles = new Map();
-  const vfsOverlay = new Map();
+  const addMetadata = (guest, attrs) => withString(guest, (ptr, len) => {
+    check(e.wemu_add_vfs_metadata(handle, ptr, len, attrs), `metadata ${guest}`);
+  });
+  const vfsStore = new NodeVfsStore();
   const addAsyncFile = (guest, host) => {
     const size = fs.statSync(host).size;
     const lo = size >>> 0;
@@ -326,7 +429,7 @@ async function main() {
         `add async ${guest}`,
       );
     });
-    vfsFiles.set(guestPathKey(guest), host);
+    vfsStore.files.set(guestPathKey(guest), host);
   };
   const completeVfs = (id, status, transferred, data = new Uint8Array(0)) => {
     withBytes(data, (ptr, len) => {
@@ -336,6 +439,11 @@ async function main() {
       );
     });
   };
+  const vfsInFlight = new Map();
+  let vfsFailure = null;
+  let vfsRequests = 0;
+  let vfsPeakInFlight = 0;
+  let acceptVfsCompletions = true;
   const serviceVfsRequest = () => {
     const id = e.wemu_pending_vfs_request_id(handle);
     const kind = e.wemu_pending_vfs_request_kind(handle);
@@ -346,48 +454,29 @@ async function main() {
       e.wemu_pending_vfs_request_path_ptr(handle),
       e.wemu_pending_vfs_request_path_len(handle),
     );
-    const key = guest;
-    const offset =
-      e.wemu_pending_vfs_request_offset_lo(handle) +
-      e.wemu_pending_vfs_request_offset_hi(handle) * 0x100000000;
-    const len = e.wemu_pending_vfs_request_len(handle);
-    if (kind === 1) {
-      const overlay = vfsOverlay.get(key);
-      const source = overlay || (vfsFiles.has(key) ? fs.readFileSync(vfsFiles.get(key)) : null);
-      if (!source) {
-        completeVfs(id, 2, 0);
-        return true;
-      }
-      const bytes = new Uint8Array(source).slice(offset, offset + len);
-      completeVfs(id, 0, bytes.length, bytes);
-      return true;
-    }
-    if (kind === 2) {
-      const dataPtr = e.wemu_pending_vfs_request_data_ptr(handle);
-      const dataLen = e.wemu_pending_vfs_request_data_len(handle);
-      const data = dataPtr && dataLen
-        ? new Uint8Array(new Uint8Array(e.memory.buffer, dataPtr, dataLen))
-        : new Uint8Array(0);
-      let bytes = vfsOverlay.get(key);
-      if (!bytes) {
-        bytes = vfsFiles.has(key)
-          ? new Uint8Array(fs.readFileSync(vfsFiles.get(key)))
-          : new Uint8Array(0);
-      }
-      const end = offset + data.length;
-      if (bytes.length < end) {
-        const grown = new Uint8Array(end);
-        grown.set(bytes);
-        bytes = grown;
-      } else {
-        bytes = new Uint8Array(bytes);
-      }
-      bytes.set(data, offset);
-      vfsOverlay.set(key, bytes);
-      completeVfs(id, 0, data.length);
-      return true;
-    }
-    completeVfs(id, 5, 0);
+    const readField = (field) => readUtf8(
+      e[`wemu_pending_vfs_request_${field}_ptr`](handle),
+      e[`wemu_pending_vfs_request_${field}_len`](handle),
+    );
+    const dataLen = e.wemu_pending_vfs_request_data_len(handle);
+    const request = {
+      id, kind, path: guest,
+      target: readField("target"), display: readField("display"),
+      attrs: e.wemu_pending_vfs_request_attrs(handle),
+      offset: (e.wemu_pending_vfs_request_offset_lo(handle) >>> 0)
+        + (e.wemu_pending_vfs_request_offset_hi(handle) >>> 0) * 0x100000000,
+      len: e.wemu_pending_vfs_request_len(handle) >>> 0,
+      data: new Uint8Array(e.memory.buffer, e.wemu_pending_vfs_request_data_ptr(handle), dataLen).slice(),
+    };
+    check(e.wemu_start_vfs_request(handle, id), `start VFS ${id}`);
+    const delay = vfsRequests++ === 0 ? cfg.vfsDelayFirstMs : 0;
+    const task = new Promise((resolve) => setTimeout(resolve, delay)).then(() => {
+      serviceNodeVfsRequest(request, vfsStore, (...reply) => {
+        if (acceptVfsCompletions) completeVfs(...reply);
+      });
+    }).catch((error) => { vfsFailure = error; }).finally(() => vfsInFlight.delete(id));
+    vfsInFlight.set(id, task);
+    vfsPeakInFlight = Math.max(vfsPeakInFlight, vfsInFlight.size);
     return true;
   };
 
@@ -397,8 +486,13 @@ async function main() {
 
   let mounted = 0;
   for (const mount of cfg.mounts) {
-    for (const host of listFiles(mount.root)) {
+    for (const host of listMountEntries(mount.root)) {
       const guest = guestPathForMount(mount, host);
+      const stat = fs.statSync(host);
+      if (stat.isDirectory()) {
+        addMetadata(guest, 0x10);
+        continue;
+      }
       if (cfg.asyncVfs) {
         addAsyncFile(guest, host);
         if (syncPeImportPath(guest)) {
@@ -407,6 +501,7 @@ async function main() {
       } else {
         addFile(guest, host);
       }
+      addMetadata(guest, (stat.mode & 0o222) === 0 ? 1 : 0x80);
       mounted++;
     }
   }
@@ -436,6 +531,7 @@ async function main() {
   let nextWakeMs = 0xffffffff;
   const runStarted = performance.now();
   while (currentInsns() < cfg.maxInsns) {
+    if (vfsFailure) throw vfsFailure;
     const result = check(e.wemu_run(handle, 0, 0), "emu_run");
     lastRun = result;
     if (result === RUN_ASYNC_IO) {
@@ -446,9 +542,26 @@ async function main() {
     }
     if (result === RUN_WAITING) {
       nextWakeMs = e.wemu_next_wake_ms(handle) >>> 0;
+      if (vfsInFlight.size) {
+        const ready = [...vfsInFlight.values()];
+        let deadline;
+        if (nextWakeMs !== 0xffffffff) ready.push(new Promise((resolve) => {
+          deadline = setTimeout(resolve, Math.max(1, nextWakeMs));
+        }));
+        try { await Promise.race(ready); }
+        finally { clearTimeout(deadline); }
+        continue;
+      }
+      if (nextWakeMs !== 0xffffffff) {
+        await new Promise((resolve) => setTimeout(resolve, Math.max(1, nextWakeMs)));
+        continue;
+      }
       break;
     }
     if (result === RUN_TIMEOUT) {
+      // A runnable CPU worker must not keep Node storage completions queued
+      // forever. This host yield preserves Rust's current guest and quota.
+      if (vfsInFlight.size) await new Promise((resolve) => setImmediate(resolve));
       continue;
     }
     if (isStopResult(result)) {
@@ -458,6 +571,9 @@ async function main() {
     throw new Error(`unknown emu_run result ${result}`);
   }
   const runMs = performance.now() - runStarted;
+  acceptVfsCompletions = false;
+  await Promise.all(vfsInFlight.values());
+  if (vfsFailure) throw vfsFailure;
 
   if (cfg.snapshotJson) {
     const snapshotPtr = e.wemu_snapshot_json_ptr(handle);
@@ -474,6 +590,7 @@ async function main() {
 
   const insns = currentInsns();
   const exitCode = e.wemu_exit_code(handle);
+  process.stdout.write(readUtf8(e.wemu_output_ptr(handle), e.wemu_output_len(handle)));
   console.log(
     `wemu wasm stopped=${stopName(stop)} run_result=${runResultName(lastRun)} next_wake_ms=${nextWakeMs} exit_code=${exitCode} insns=${insns} instantiate_ms=${instantiateMs.toFixed(3)} run_ms=${runMs.toFixed(3)} eip=${e
       .wemu_eip(handle)
@@ -481,14 +598,16 @@ async function main() {
       .padStart(8, "0")} eax=${e.wemu_reg(handle, 0).toString(16).padStart(8, "0")} esp=${e
       .wemu_reg(handle, 4)
       .toString(16)
-      .padStart(8, "0")} last_hle=${lastHle() || "-"} mounted_files=${mounted} screenshot=${
+      .padStart(8, "0")} last_hle=${lastHle() || "-"} mounted_files=${mounted} vfs_requests=${vfsRequests} vfs_peak_in_flight=${vfsPeakInFlight} screenshot=${
       cfg.screenshot || "-"
     }`,
   );
   e.wemu_destroy(handle);
 }
 
-main().catch((err) => {
-  console.error(err.message);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error(err.message);
+    process.exit(1);
+  });
+}

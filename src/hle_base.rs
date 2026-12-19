@@ -10,6 +10,7 @@ use std::sync::Once;
 use crate::arena::{ArenaAllocOptions, ArenaAllocation, GuestArena};
 use crate::cpu::Reg;
 use crate::guest_path::GuestPath;
+use crate::kernel::{KernelObject, ObjectKind, ObjectRef, ObjectWeak};
 use crate::memory::{align_down, align_up, Memory, PagePerm, WriteContext, PAGE_SIZE};
 use crate::pe::PeImage;
 use crate::{write_registers, Emulator, Error, Result, StopReason};
@@ -45,7 +46,6 @@ const ALLOCATION_GRANULARITY: u32 = 0x0001_0000;
 const HLE_ALLOC_GUARD_SIZE: u32 = PAGE_SIZE;
 const INVALID_HANDLE_VALUE: u32 = 0xffff_ffff;
 const HLE_PROCESS_ID: u32 = 1;
-const HLE_THREAD_ID: u32 = 1;
 const MESSAGE_FLOOD_DISPATCH_LIMIT: u32 = 64;
 const MESSAGE_TYPE_HISTORY_LEN: usize = 10;
 
@@ -140,8 +140,23 @@ macro_rules! trace_gdi {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VfsMutationOutput {
+    None,
+    LegacyZeroWrite,
+    LegacyOpen { info: u32 },
+    MmioOpen { info: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HleWaitState {
     Ready,
+    Objects {
+        id: u64,
+        until_ms: Option<u64>,
+    },
+    SentMessage {
+        id: u64,
+    },
     Message {
         out: u32,
         filter: MessageFilter,
@@ -158,10 +173,17 @@ pub enum HleWaitState {
     VfsWrite {
         request_id: u32,
         written_out: u32,
+        minimum_written: u32,
         ret_transferred: bool,
         ret_item_size: u32,
         fail_value: u32,
         arg_bytes: u32,
+    },
+    VfsMutation {
+        request_id: u32,
+        fail_value: u32,
+        arg_bytes: u32,
+        output: VfsMutationOutput,
     },
     Timeout {
         until_ms: u64,
@@ -278,7 +300,38 @@ impl<T, E: std::fmt::Display> HleMust<T> for std::result::Result<T, E> {
     }
 }
 
+/// HLE state owned by one guest thread. The active values live in `Hle` so
+/// existing ABI helpers keep direct field access; switching moves every field.
+#[derive(Default)]
+pub(crate) struct HleThreadState {
+    last_error: u32,
+    wsa_last_error: u32,
+    fls_slots: Vec<u32>,
+    hle_callback_stack: Vec<HleCallbackFrame>,
+    mm_timer_callback_active: bool,
+    cooperative_idle: bool,
+    rand_seed: u32,
+    winsock_inet_ntoa_buffer: u32,
+    crt_thread_data: u32,
+}
+
+impl HleThreadState {
+    pub(crate) fn new() -> Self {
+        Self {
+            rand_seed: 1,
+            ..Self::default()
+        }
+    }
+}
+
 pub struct Hle {
+    pub(crate) active_thread_id: u32,
+    // The active queue has one authoritative slot; only inactive queues need
+    // a keyed lookup. USER polling never searches a map for its own thread.
+    active_thread_messages: Option<ThreadMessages>,
+    thread_messages: std::collections::BTreeMap<u32, ThreadMessages>,
+    message_changes: std::collections::BTreeSet<u32>,
+    sent_messages: SentMessages,
     next_thunk: u32,
     entries: Vec<HleEntry>,
     entries_by_name: HashMap<String, u32>,
@@ -289,10 +342,13 @@ pub struct Hle {
     missing_hle_report: String,
     strict_hle_imports: bool,
     handles: Vec<Option<Handle>>,
+    next_file_serial: u64,
     vfs: Vfs,
     named_kernel_objects: HashMap<String, NamedKernelObject>,
     modules: HashMap<String, u32>,
     module_images: HashMap<u32, PeImage>,
+    module_load_order: Vec<u32>,
+    loader: LoaderState,
     next_module: u32,
     module_arena: GuestArena,
     heap_arena: GuestArena,
@@ -333,7 +389,9 @@ pub struct Hle {
     command_line_a: u32,
     command_line_w: u32,
     environment_a: u32,
-    tls_slots: Vec<u32>,
+    tls_allocated: Vec<bool>,
+    fls_callbacks: Vec<Option<u32>>,
+    fls_slots: Vec<u32>,
     input_messages: Vec<Message>,
     app_messages: Vec<Message>,
     last_queued_message: Option<MessageEvent>,
@@ -351,10 +409,16 @@ pub struct Hle {
     frontend_fps: u32,
     frontend_microseconds_per_frame: u64,
     timers: Vec<Timer>,
+    pub(crate) next_user_timer_check_ms: u64,
     next_timer_id: u32,
     mm_timers: Vec<MmTimer>,
     next_mm_timer_id: u32,
     async_return_thunk: u32,
+    thread_return_thunk: u32,
+    crt_thread_return_thunk: u32,
+    thread_start_thunk: u32,
+    thread_detach_thunk: u32,
+    process_detach_thunk: u32,
     button_wndproc_thunk: u32,
     // Guest callbacks entered from HLE return to wemu!__async_return, not to the
     // original Win32 API implementation. Non-tail APIs such as CreateWindowEx
@@ -404,6 +468,7 @@ pub struct Hle {
     error_mode: u32,
     fake_time: u32,
     rand_seed: u32,
+    crt_thread_data: u32,
     module_file_name: String,
     winsock_inet_ntoa_buffer: u32,
 }
@@ -432,10 +497,7 @@ enum Handle {
     },
     Socket,
     Process,
-    Event,
-    Mutex,
-    Semaphore,
-    Thread,
+    Kernel(ObjectRef),
 }
 
 enum FileBackend {
@@ -445,11 +507,14 @@ enum FileBackend {
 }
 
 struct FileHandle {
+    serial: u64,
+    idle: ObjectRef,
     key: String,
     backend: FileBackend,
     pos: u64,
     size: u64,
     writable: bool,
+    readable: bool,
 }
 
 enum FileReadResult {
@@ -466,15 +531,46 @@ enum FileWriteResult {
     },
 }
 
+fn grow_file_bytes(bytes: &mut Vec<u8>, size: u64) -> std::io::Result<()> {
+    let size = usize::try_from(size).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    if size > bytes.len() {
+        bytes
+            .try_reserve(size - bytes.len())
+            .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+        bytes.resize(size, 0);
+    }
+    Ok(())
+}
+
+fn file_seek_target(pos: u64, size: u64, dist: i64, method: u32) -> VfsResult<u64> {
+    let base = match method {
+        0 => 0,
+        1 => pos,
+        2 => size,
+        _ => return Err(87),
+    };
+    let target = base as i128 + dist as i128;
+    if target < 0 {
+        return Err(131);
+    } // ERROR_NEGATIVE_SEEK
+    if target > i64::MAX as i128 {
+        return Err(87);
+    }
+    Ok(target as u64)
+}
+
 impl FileHandle {
     fn host(key: String, file: File, writable: bool) -> Self {
         let size = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
         Self {
             key,
             backend: FileBackend::Host(file),
+            serial: 0,
+            idle: KernelObject::new(ObjectKind::Event { manual: true, signaled: true }),
             pos: 0,
             size,
             writable,
+            readable: true,
         }
     }
 
@@ -483,9 +579,12 @@ impl FileHandle {
         Self {
             key,
             backend: FileBackend::Memory(data),
+            serial: 0,
+            idle: KernelObject::new(ObjectKind::Event { manual: true, signaled: true }),
             pos: 0,
             size,
             writable,
+            readable: true,
         }
     }
 
@@ -493,13 +592,22 @@ impl FileHandle {
         Self {
             key,
             backend: FileBackend::Async,
+            serial: 0,
+            idle: KernelObject::new(ObjectKind::Event { manual: true, signaled: true }),
             pos: 0,
             size,
             writable,
+            readable: true,
         }
     }
 
     fn read(&mut self, out: &mut [u8]) -> FileReadResult {
+        if !self.readable {
+            return FileReadResult::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "file handle is not readable",
+            )));
+        }
         match &mut self.backend {
             FileBackend::Host(file) => {
                 let result = file.read(out);
@@ -510,7 +618,7 @@ impl FileHandle {
             }
             FileBackend::Memory(data) => {
                 let data = data.borrow();
-                let start = (self.pos as usize).min(data.len());
+                let start = self.pos.min(data.len() as u64) as usize;
                 let read = out.len().min(data.len().saturating_sub(start));
                 out[..read].copy_from_slice(&data[start..start + read]);
                 self.pos = self.pos.saturating_add(read as u64);
@@ -518,12 +626,11 @@ impl FileHandle {
             }
             FileBackend::Async => {
                 let offset = self.pos;
-                let read = out.len().min(self.size.saturating_sub(offset) as usize);
-                self.pos = self.pos.saturating_add(read as u64);
+                let read = (out.len() as u64).min(self.size.saturating_sub(offset)) as u32;
                 FileReadResult::Pending {
                     key: self.key.clone(),
                     offset,
-                    len: read as u32,
+                    len: read,
                 }
             }
         }
@@ -536,6 +643,9 @@ impl FileHandle {
                 "file handle is not writable",
             )));
         }
+        if data.is_empty() {
+            return FileWriteResult::Ready(Ok(0));
+        }
         match &mut self.backend {
             FileBackend::Host(file) => {
                 let result = file.write(&data);
@@ -546,21 +656,22 @@ impl FileHandle {
                 FileWriteResult::Ready(result)
             }
             FileBackend::Memory(file_data) => {
-                let start = self.pos as usize;
-                let end = start.saturating_add(data.len());
+                let Some(end) = self.pos.checked_add(data.len() as u64) else {
+                    return FileWriteResult::Ready(Err(std::io::Error::from(
+                        std::io::ErrorKind::InvalidInput,
+                    )));
+                };
                 let mut file_data = file_data.borrow_mut();
-                if file_data.len() < end {
-                    file_data.resize(end, 0);
+                if let Err(error) = grow_file_bytes(&mut file_data, end) {
+                    return FileWriteResult::Ready(Err(error));
                 }
-                file_data[start..end].copy_from_slice(&data);
-                self.pos = end as u64;
+                file_data[self.pos as usize..end as usize].copy_from_slice(&data);
+                self.pos = end;
                 self.size = self.size.max(self.pos);
                 FileWriteResult::Ready(Ok(data.len()))
             }
             FileBackend::Async => {
                 let offset = self.pos;
-                self.pos = self.pos.saturating_add(data.len() as u64);
-                self.size = self.size.max(self.pos);
                 FileWriteResult::Pending {
                     key: self.key.clone(),
                     offset,
@@ -572,7 +683,10 @@ impl FileHandle {
 
     fn size(&mut self) -> u64 {
         match &mut self.backend {
-            FileBackend::Host(file) => file.metadata().map(|metadata| metadata.len()).unwrap_or(self.size),
+            FileBackend::Host(file) => file
+                .metadata()
+                .map(|metadata| metadata.len())
+                .unwrap_or(self.size),
             FileBackend::Memory(data) => data.borrow().len() as u64,
             FileBackend::Async => self.size,
         }
@@ -625,62 +739,30 @@ impl FileHandle {
     }
 
     fn seek(&mut self, dist: i64, method: u32) -> std::io::Result<u64> {
-        match &mut self.backend {
-            FileBackend::Host(file) => {
-                let seek = match method {
-                    0 => SeekFrom::Start(dist.max(0) as u64),
-                    1 => SeekFrom::Current(dist),
-                    2 => SeekFrom::End(dist),
-                    _ => SeekFrom::Current(0),
-                };
-                let pos = file.seek(seek)?;
-                self.pos = pos;
-                Ok(pos)
-            }
-            FileBackend::Memory(data) => {
-                let len = data.borrow().len() as i64;
-                let next = match method {
-                    0 => dist,
-                    1 => self.pos as i64 + dist,
-                    2 => len + dist,
-                    _ => self.pos as i64,
-                };
-                self.pos = next.max(0) as u64;
-                Ok(self.pos)
-            }
-            FileBackend::Async => {
-                let len = self.size as i64;
-                let next = match method {
-                    0 => dist,
-                    1 => self.pos as i64 + dist,
-                    2 => len + dist,
-                    _ => self.pos as i64,
-                };
-                self.pos = next.max(0) as u64;
-                Ok(self.pos)
-            }
+        let target = file_seek_target(self.current_pos(), self.size(), dist, method)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        if let FileBackend::Host(file) = &mut self.backend {
+            file.seek(SeekFrom::Start(target))?;
         }
+        self.pos = target;
+        Ok(target)
     }
 
     fn set_end(&mut self) -> std::io::Result<()> {
-        match &mut self.backend {
-            FileBackend::Host(file) => {
-                let pos = file.stream_position()?;
-                file.set_len(pos)?;
-                self.size = pos;
-                self.pos = pos;
-                Ok(())
-            }
-            FileBackend::Memory(data) => {
-                data.borrow_mut().resize(self.pos as usize, 0);
-                self.size = self.pos;
-                Ok(())
-            }
-            FileBackend::Async => {
-                self.size = self.pos;
-                Ok(())
-            }
+        if !self.writable {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
         }
+        match &mut self.backend {
+            FileBackend::Host(file) => file.set_len(self.pos)?,
+            FileBackend::Memory(data) => {
+                let mut data = data.borrow_mut();
+                grow_file_bytes(&mut data, self.pos)?;
+                data.truncate(self.pos as usize);
+            }
+            FileBackend::Async => return Err(std::io::ErrorKind::WouldBlock.into()),
+        }
+        self.size = self.pos;
+        Ok(())
     }
 
     fn mapping_bytes(&mut self) -> Vec<u8> {
@@ -702,16 +784,18 @@ impl FileHandle {
 }
 
 enum NamedKernelObject {
-    Event,
+    Sync(ObjectWeak),
     FileMapping(Rc<RefCell<Vec<u8>>>),
 }
 
 fn kernel_object_key(name: &str) -> Option<String> {
-    (!name.is_empty()).then(|| name.to_ascii_lowercase())
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Message {
+    // Zero resolves through HWND ownership; thread messages carry an explicit ID.
+    thread: u32,
     hwnd: u32,
     msg: u32,
     wparam: u32,
@@ -779,6 +863,7 @@ struct MouseTarget {
 
 #[derive(Clone)]
 struct HleWindow {
+    thread: u32,
     hwnd: u32,
     parent: u32,
     id: u32,
@@ -901,6 +986,7 @@ enum HleControlKind {
 
 #[derive(Clone, Copy)]
 struct Timer {
+    thread: u32,
     hwnd: u32,
     id: u32,
     proc: u32,
@@ -914,6 +1000,7 @@ struct Timer {
 
 #[derive(Clone, Copy)]
 struct MmTimer {
+    thread: u32,
     id: u32,
     callback: u32,
     user: u32,
@@ -957,6 +1044,8 @@ struct WindowProcMessageChain {
 
 #[derive(Clone)]
 enum HleCallbackContinuation {
+    SentMessage(Box<SentMessageFrame>),
+    Runtime(Box<RuntimeCallbacks>),
     CreateWindow(CreateWindowContinuation),
     DialogInit(DialogInitContinuation),
     WindowProcMessageChain(WindowProcMessageChain),
@@ -1103,9 +1192,32 @@ fn align_up_to(value: u32, alignment: u32) -> Result<u32> {
 }
 
 impl Hle {
+    pub(crate) fn swap_thread_state(&mut self, state: &mut HleThreadState) {
+        std::mem::swap(&mut self.last_error, &mut state.last_error);
+        std::mem::swap(&mut self.wsa_last_error, &mut state.wsa_last_error);
+        std::mem::swap(&mut self.fls_slots, &mut state.fls_slots);
+        std::mem::swap(&mut self.hle_callback_stack, &mut state.hle_callback_stack);
+        std::mem::swap(
+            &mut self.mm_timer_callback_active,
+            &mut state.mm_timer_callback_active,
+        );
+        std::mem::swap(&mut self.cooperative_idle, &mut state.cooperative_idle);
+        std::mem::swap(&mut self.rand_seed, &mut state.rand_seed);
+        std::mem::swap(&mut self.crt_thread_data, &mut state.crt_thread_data);
+        std::mem::swap(
+            &mut self.winsock_inet_ntoa_buffer,
+            &mut state.winsock_inet_ntoa_buffer,
+        );
+    }
+
     pub fn new() -> Self {
         init_hle_trace_flags_from_env();
         let mut hle = Self {
+            active_thread_id: 1,
+            active_thread_messages: None,
+            thread_messages: std::collections::BTreeMap::new(),
+            message_changes: std::collections::BTreeSet::new(),
+            sent_messages: SentMessages::default(),
             next_thunk: HLE_BASE,
             entries: Vec::new(),
             entries_by_name: HashMap::new(),
@@ -1116,10 +1228,13 @@ impl Hle {
             missing_hle_report: String::new(),
             strict_hle_imports: cfg!(debug_assertions),
             handles: Vec::new(),
+            next_file_serial: 0,
             vfs: Vfs::default(),
             named_kernel_objects: HashMap::new(),
             modules: HashMap::new(),
             module_images: HashMap::new(),
+            module_load_order: Vec::new(),
+            loader: LoaderState::default(),
             next_module: 0x6000_0000,
             module_arena: GuestArena::new("module", MODULE_BASE, MODULE_SIZE),
             heap_arena: GuestArena::new("hle-heap", HEAP_BASE, HEAP_SIZE).retain_freed_pages(),
@@ -1154,13 +1269,19 @@ impl Hle {
             next_hook_handle: HOOK_HANDLE_BASE,
             hooks: Vec::new(),
             virtual_arena: GuestArena::new("virtual", VIRTUAL_BASE, VIRTUAL_SIZE),
-            virtual_high_arena: GuestArena::new("virtual-high", VIRTUAL_HIGH_BASE, VIRTUAL_HIGH_SIZE),
+            virtual_high_arena: GuestArena::new(
+                "virtual-high",
+                VIRTUAL_HIGH_BASE,
+                VIRTUAL_HIGH_SIZE,
+            ),
             last_error: 0,
             wsa_last_error: 0,
             command_line_a: 0,
             command_line_w: 0,
             environment_a: 0,
-            tls_slots: Vec::new(),
+            tls_allocated: Vec::new(),
+            fls_callbacks: Vec::new(),
+            fls_slots: Vec::new(),
             input_messages: Vec::new(),
             app_messages: Vec::new(),
             last_queued_message: None,
@@ -1178,10 +1299,16 @@ impl Hle {
             frontend_fps: 0,
             frontend_microseconds_per_frame: 0,
             timers: Vec::new(),
+            next_user_timer_check_ms: u64::MAX,
             next_timer_id: 1,
             mm_timers: Vec::new(),
             next_mm_timer_id: 1,
             async_return_thunk: 0,
+            thread_return_thunk: 0,
+            crt_thread_return_thunk: 0,
+            thread_start_thunk: 0,
+            thread_detach_thunk: 0,
+            process_detach_thunk: 0,
             button_wndproc_thunk: 0,
             hle_callback_stack: Vec::new(),
             mm_timer_callback_active: false,
@@ -1227,10 +1354,16 @@ impl Hle {
             error_mode: 0,
             fake_time: 1,
             rand_seed: 1,
+            crt_thread_data: 0,
             module_file_name: "C:\\wemu.exe".to_string(),
             winsock_inet_ntoa_buffer: 0,
         };
         hle.async_return_thunk = hle.register_symbol("wemu", "__async_return", hle_async_return);
+        hle.thread_return_thunk = hle.register_symbol("wemu", "__thread_return", hle_thread_return);
+        hle.crt_thread_return_thunk = hle.register_symbol("wemu", "__crt_thread_return", hle_crt_thread_return);
+        hle.thread_start_thunk = hle.register_symbol("wemu", "__thread_start", hle_thread_start);
+        hle.thread_detach_thunk = hle.register_symbol("wemu", "__thread_detach", hle_thread_detach);
+        hle.process_detach_thunk = hle.register_symbol("wemu", "__process_detach", hle_process_detach);
         hle.button_wndproc_thunk =
             hle.register_symbol("wemu", "__button_wndproc", hle_button_wndproc);
         hle.ddraw_enum_continue_thunk = hle.register_symbol(
@@ -1308,11 +1441,17 @@ impl Hle {
     }
 
     pub fn has_input_messages(&self) -> bool {
-        !self.input_messages.is_empty()
+        self.input_messages.iter().any(|message| self.message_thread(*message) == self.active_thread_id)
     }
 
     pub fn has_matching_message(&self, filter: MessageFilter) -> bool {
         self.matching_queued_message(filter).is_some()
+    }
+
+    pub(crate) fn has_matching_thread_message(&self, thread: u32, filter: MessageFilter) -> bool {
+        self.input_messages.iter().chain(&self.app_messages).any(|message| {
+            self.message_thread(*message) == thread && self.message_matches_filter(*message, filter)
+        })
     }
 
     fn matching_queued_message(&self, filter: MessageFilter) -> Option<QueuedMessage> {
@@ -1335,7 +1474,8 @@ impl Hle {
     fn matching_message_index(&self, messages: &[Message], filter: MessageFilter) -> Option<usize> {
         messages
             .iter()
-            .position(|message| self.message_matches_filter(*message, filter))
+            .position(|message| self.message_thread(*message) == self.active_thread_id
+                && self.message_matches_filter(*message, filter))
     }
 
     fn message_matches_filter(&self, message: Message, filter: MessageFilter) -> bool {
@@ -1592,6 +1732,15 @@ impl Hle {
     }
 
     fn note_queued_message(&mut self, source: &'static str, message: Message) {
+        let thread = self.message_thread(message);
+        let queue = self.ensure_message_queue(thread);
+        queue.changed |= message_queue_bits(message);
+        // Queue change bits persist for the next MsgWait/GetQueueStatus call.
+        // Only an already registered wait needs a kernel-event notification.
+        let waiting = queue.event.borrow().has_waiters();
+        if waiting {
+            self.message_changes.insert(thread);
+        }
         self.last_queued_message = Some(MessageEvent { source, message });
     }
 
@@ -1607,7 +1756,11 @@ impl Hle {
         self.last_removed_message = Some(MessageEvent { source, message });
     }
 
-    fn note_dispatched_message(&mut self, message: Message, proc: u32) -> Option<MessageFloodReport> {
+    fn note_dispatched_message(
+        &mut self,
+        message: Message,
+        proc: u32,
+    ) -> Option<MessageFloodReport> {
         self.last_dispatched_message = Some(DispatchEvent { message, proc });
         self.note_dispatched_message_type(message.msg);
         self.note_message_flood(message, proc)
@@ -1684,6 +1837,7 @@ impl Hle {
         self.cursor_y = y;
         let target = self.mouse_target(x, y);
         let new_message = Message {
+            thread: 0,
             hwnd: target.hwnd,
             msg: WM_MOUSEMOVE,
             wparam: 0,
@@ -1709,6 +1863,7 @@ impl Hle {
         self.cursor_x = screen_x;
         self.cursor_y = screen_y;
         let new_message = Message {
+            thread: 0,
             hwnd: target.hwnd,
             msg: WM_MOUSEMOVE,
             wparam: 0,
@@ -1739,6 +1894,7 @@ impl Hle {
         let target = self.mouse_target(x, y);
         self.focus_from_mouse(target.hwnd);
         let message = Message {
+            thread: 0,
             hwnd: target.hwnd,
             msg: WM_LBUTTONDOWN,
             wparam: MK_LBUTTON,
@@ -1759,6 +1915,7 @@ impl Hle {
         }
         self.focus_from_mouse(target.hwnd);
         let message = Message {
+            thread: 0,
             hwnd: target.hwnd,
             msg: WM_LBUTTONDOWN,
             wparam: MK_LBUTTON,
@@ -1768,13 +1925,7 @@ impl Hle {
         self.note_queued_message("input-down-client", message);
     }
 
-    pub fn activate_menu_bar_at(
-        &mut self,
-        x: u32,
-        y: u32,
-        screen_w: u32,
-        screen_h: u32,
-    ) -> bool {
+    pub fn activate_menu_bar_at(&mut self, x: u32, y: u32, screen_w: u32, screen_h: u32) -> bool {
         let Some(hit) = self.menu_bar_hit(x as i32, y as i32) else {
             return false;
         };
@@ -1795,6 +1946,7 @@ impl Hle {
         }
         if hit.id != 0 {
             let message = Message {
+                thread: 0,
                 hwnd: hit.hwnd,
                 msg: 0x0111,
                 wparam: hit.id,
@@ -1817,6 +1969,7 @@ impl Hle {
         }
         let target = self.mouse_target(x, y);
         let message = Message {
+            thread: 0,
             hwnd: target.hwnd,
             msg: WM_LBUTTONUP,
             wparam: 0,
@@ -1841,6 +1994,7 @@ impl Hle {
             return;
         }
         let message = Message {
+            thread: 0,
             hwnd: target.hwnd,
             msg: WM_LBUTTONUP,
             wparam: 0,
@@ -1864,6 +2018,7 @@ impl Hle {
         }
         let target = self.mouse_target(x, y);
         let message = Message {
+            thread: 0,
             hwnd: target.hwnd,
             msg: WM_RBUTTONDOWN,
             wparam: MK_RBUTTON,
@@ -1883,6 +2038,7 @@ impl Hle {
             return;
         }
         let message = Message {
+            thread: 0,
             hwnd: target.hwnd,
             msg: WM_RBUTTONDOWN,
             wparam: MK_RBUTTON,
@@ -1901,6 +2057,7 @@ impl Hle {
         }
         let target = self.mouse_target(x, y);
         let message = Message {
+            thread: 0,
             hwnd: target.hwnd,
             msg: WM_RBUTTONUP,
             wparam: 0,
@@ -1919,6 +2076,7 @@ impl Hle {
             return;
         }
         let message = Message {
+            thread: 0,
             hwnd: target.hwnd,
             msg: WM_RBUTTONUP,
             wparam: 0,
@@ -1961,6 +2119,7 @@ impl Hle {
             self.mark_hle_windows_dirty();
         }
         let message = Message {
+            thread: 0,
             hwnd,
             msg: 0x0111,
             wparam: command,
@@ -2032,6 +2191,7 @@ impl Hle {
         const WM_CHAR: u32 = 0x0102;
         let hwnd = self.focused_key_window();
         let message = Message {
+            thread: 0,
             hwnd,
             msg: WM_CHAR,
             wparam: ch,
@@ -2054,6 +2214,7 @@ impl Hle {
         let scan = vk_to_scan_code(vk);
         let lparam = lparam | ((scan & 0xff) << 16);
         let message = Message {
+            thread: 0,
             hwnd,
             msg,
             wparam: vk,
@@ -2187,6 +2348,7 @@ impl Hle {
             return None;
         }
         Some(Message {
+            thread: 0,
             hwnd: window.parent,
             msg: 0x0111,
             wparam: window.id,
@@ -2207,6 +2369,7 @@ impl Hle {
             return None;
         }
         Some(Message {
+            thread: 0,
             hwnd: popup.owner,
             msg: 0x0111,
             wparam: item.id,
@@ -2295,6 +2458,8 @@ impl Hle {
         scheduler_frame: u64,
         target: HleDelayTarget,
     ) -> u32 {
+        let thread = self.window(hwnd).map_or(self.active_thread_id, |window| window.thread);
+        self.ensure_message_queue(thread);
         let id = if requested_id == 0 {
             let id = self.next_timer_id.max(1);
             self.next_timer_id = id.wrapping_add(1).max(1);
@@ -2304,10 +2469,13 @@ impl Hle {
         };
         let period_ms = target.delay_ms;
         let period_frames = target.frame_count;
+        // Creating/rearming a timer may bring the next deadline forward.
+        // Removing or delaying one can leave an early (but never late) check.
+        self.next_user_timer_check_ms = self.next_user_timer_check_ms.min(target.until_ms(now_ms));
         if let Some(timer) = self
             .timers
             .iter_mut()
-            .find(|timer| timer.hwnd == hwnd && timer.id == id)
+            .find(|timer| timer.hwnd == hwnd && timer.id == id && timer.thread == thread)
         {
             timer.proc = proc;
             timer.period_ms = period_ms;
@@ -2316,6 +2484,7 @@ impl Hle {
             timer.eligible_frame = target.eligible_frame(scheduler_frame);
         } else {
             self.timers.push(Timer {
+                thread,
                 hwnd,
                 id,
                 proc,
@@ -2331,8 +2500,9 @@ impl Hle {
     }
 
     pub fn kill_timer(&mut self, hwnd: u32, id: u32) {
+        let thread = self.window(hwnd).map_or(self.active_thread_id, |window| window.thread);
         self.timers
-            .retain(|timer| !(timer.hwnd == hwnd && timer.id == id));
+            .retain(|timer| !(timer.hwnd == hwnd && timer.id == id && timer.thread == thread));
     }
 
     pub fn next_message_timer_ms(&self) -> Option<u64> {
@@ -2360,6 +2530,7 @@ impl Hle {
         let period_ms = target.delay_ms;
         let period_frames = target.frame_count;
         self.mm_timers.push(MmTimer {
+            thread: self.active_thread_id,
             id,
             callback,
             user,
@@ -2388,7 +2559,8 @@ impl Hle {
         let index = self
             .mm_timers
             .iter()
-            .position(|timer| now_ms >= timer.next_ms && scheduler_frame >= timer.eligible_frame)?;
+            .position(|timer| timer.thread == self.active_thread_id
+                && now_ms >= timer.next_ms && scheduler_frame >= timer.eligible_frame)?;
         let timer = self.mm_timers[index];
         self.mm_timers[index].due_count = self.mm_timers[index].due_count.saturating_add(1);
         self.mm_timers[index].call_count = self.mm_timers[index].call_count.saturating_add(1);
@@ -2481,8 +2653,11 @@ impl Hle {
     }
 
     fn pop_hle_callback_frame(&mut self) -> HleCallbackFrame {
-        self.mm_timer_callback_active = false;
-        self.hle_callback_stack.pop().unwrap_or_default()
+        let frame = self.hle_callback_stack.pop().expect("async return without an HLE callback frame");
+        if matches!(&frame.continuation, Some(HleCallbackContinuation::AsyncCpu { .. })) {
+            self.mm_timer_callback_active = false;
+        }
+        frame
     }
 
     pub fn set_windows_hook(&mut self, id: i32, proc: u32, hmod: u32, thread_id: u32) -> u32 {
@@ -2506,7 +2681,7 @@ impl Hle {
             .iter()
             .rev()
             .copied()
-            .find(|hook| hook.id == id && (hook.thread_id == 0 || hook.thread_id == HLE_THREAD_ID))
+            .find(|hook| hook.id == id && (hook.thread_id == 0 || hook.thread_id == self.active_thread_id))
     }
 
     pub fn unhook_windows_hook(&mut self, handle: u32) -> bool {
@@ -2516,6 +2691,9 @@ impl Hle {
     }
 
     pub fn pump_timers(&mut self, now_ms: u64, scheduler_frame: u64) {
+        if now_ms < self.next_user_timer_check_ms {
+            return;
+        }
         const WM_TIMER: u32 = 0x0113;
         for index in 0..self.timers.len() {
             let timer = self.timers[index];
@@ -2524,10 +2702,12 @@ impl Hle {
             }
             self.timers[index].due_count = self.timers[index].due_count.saturating_add(1);
             let pending = self.app_messages.iter().any(|message| {
-                message.hwnd == timer.hwnd && message.msg == WM_TIMER && message.wparam == timer.id
+                self.message_thread(*message) == timer.thread
+                    && message.hwnd == timer.hwnd && message.msg == WM_TIMER && message.wparam == timer.id
             });
             if !pending {
                 let message = Message {
+                    thread: timer.thread,
                     hwnd: timer.hwnd,
                     msg: WM_TIMER,
                     wparam: timer.id,
@@ -2541,6 +2721,7 @@ impl Hle {
             self.timers[index].eligible_frame =
                 next_period_frame(scheduler_frame, timer.period_frames);
         }
+        self.next_user_timer_check_ms = self.next_message_timer_ms().unwrap_or(u64::MAX);
     }
 
     pub fn resolve_import(&mut self, dll: &str, name: &str) -> u32 {
@@ -2638,9 +2819,9 @@ impl Hle {
             return Ok(self.resolve_import(&dll, name));
         }
         if self.load_mounted_pe_module(mem, &dll)?.is_some() {
-            return self.resolve_loaded_module_export(&dll, name).ok_or_else(|| {
-                Error::Pe(format!("mapped DLL {dll} does not export {name}"))
-            });
+            return self
+                .resolve_loaded_module_export(&dll, name)
+                .ok_or_else(|| Error::Pe(format!("mapped DLL {dll} does not export {name}")));
         }
         Err(Error::Pe(format!(
             "refusing to HLE non-runtime DLL import {dll}!{name}"
@@ -2666,6 +2847,7 @@ impl Hle {
             let handle = image.image_base;
             trace_fs!("Load mounted virtual PE module {key} -> {handle:08x}");
             self.module_images.insert(handle, image);
+            self.module_load_order.push(handle);
             self.modules.insert(key.clone(), handle);
             if let Some(file_name) = key.rsplit('\\').next() {
                 self.modules.insert(file_name.to_string(), handle);
@@ -2687,6 +2869,7 @@ impl Hle {
         let image = crate::pe::load_pe32_dll(&path, mem, self)?;
         let handle = image.image_base;
         self.module_images.insert(handle, image);
+        self.module_load_order.push(handle);
         self.modules.insert(key, handle);
         if let Some(file_name) = path.file_name().and_then(|s| s.to_str()) {
             self.modules.insert(file_name.to_ascii_lowercase(), handle);
@@ -2706,17 +2889,6 @@ impl Hle {
             .iter()
             .find(|(name, module)| **module == handle && is_hle_runtime_dll(name))
             .map(|(name, _)| name.clone())
-    }
-
-    pub fn dll_process_attach_entries(&self) -> Vec<(u32, u32)> {
-        let mut entries: Vec<(u32, u32)> = self
-            .module_images
-            .values()
-            .filter(|image| image.entry != image.image_base)
-            .map(|image| (image.image_base, image.entry))
-            .collect();
-        entries.sort_by_key(|(image_base, _)| *image_base);
-        entries
     }
 
     pub fn register_symbol(&mut self, dll: &str, name: &str, callback: HleCallback) -> u32 {
@@ -2785,6 +2957,7 @@ impl Hle {
     }
 
     pub fn dispatch(emu: &mut Emulator) -> Result<Option<StopReason>> {
+        emu.read_current_teb_error()?;
         let addr = emu.cpu.eip;
         let entry = hle_index(addr)
             .and_then(|index| emu.hle.entries.get(index))
@@ -2811,6 +2984,7 @@ impl Hle {
             }));
         }
         let result = (entry.callback)(emu, &entry);
+        emu.write_current_teb_error()?;
         if watch_writes {
             emu.memory.set_write_context(None);
         }
@@ -2824,6 +2998,9 @@ impl Hle {
         };
         if let Some(reason) = emu.stopped {
             return Ok(Some(reason));
+        }
+        if emu.hle_tasks[emu.current_hle_task].exit_code.is_some() {
+            return Ok(None);
         }
         if emu.cpu.eip != entry.addr {
             return Ok(None);
@@ -3031,10 +3208,9 @@ impl Hle {
     }
 
     fn set_guest_surface_palette(&mut self, surface: SurfaceInfo, palette: u32) {
-        let entry = self
-            .guest_surfaces
-            .entry(surface.obj)
-            .or_insert_with(|| GuestSurface::from_info(surface, surface_role_for_caps(surface.caps)));
+        let entry = self.guest_surfaces.entry(surface.obj).or_insert_with(|| {
+            GuestSurface::from_info(surface, surface_role_for_caps(surface.caps))
+        });
         entry.refresh(surface);
         if entry.palette != palette {
             entry.palette = palette;
@@ -3068,10 +3244,9 @@ impl Hle {
     }
 
     fn mark_guest_surface_dirty(&mut self, surface: SurfaceInfo, rect: RectI) -> bool {
-        let entry = self
-            .guest_surfaces
-            .entry(surface.obj)
-            .or_insert_with(|| GuestSurface::from_info(surface, surface_role_for_caps(surface.caps)));
+        let entry = self.guest_surfaces.entry(surface.obj).or_insert_with(|| {
+            GuestSurface::from_info(surface, surface_role_for_caps(surface.caps))
+        });
         entry.refresh(surface);
         let dirty = entry.mark_dirty(rect);
         if dirty {
@@ -3318,7 +3493,9 @@ impl Hle {
                 .virtual_arena
                 .allocation_containing(addr)
                 .or_else(|| self.virtual_high_arena.allocation_containing(addr));
-            let Some(region) = region else { return Ok(false) };
+            let Some(region) = region else {
+                return Ok(false);
+            };
             let decommit_end = (addr as u64).saturating_add(size as u64);
             let region_end = region.base as u64 + region.size as u64;
             if decommit_end > region_end {
@@ -3368,7 +3545,11 @@ impl Hle {
         handle
     }
 
-    fn alloc_handle(&mut self, handle: Handle) -> u32 {
+    fn alloc_handle(&mut self, mut handle: Handle) -> u32 {
+        if let Handle::File(file) = &mut handle {
+            self.next_file_serial = self.next_file_serial.checked_add(1).expect("file identity exhausted");
+            file.serial = self.next_file_serial;
+        }
         for (i, slot) in self.handles.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(handle);
@@ -3388,7 +3569,9 @@ impl Hle {
         }
     }
 
-    fn register_window(&mut self, window: HleWindow) {
+    fn register_window(&mut self, mut window: HleWindow) {
+        window.thread = self.active_thread_id;
+        self.ensure_message_queue(window.thread);
         self.windows.insert(window.hwnd, window);
     }
 
@@ -3771,7 +3954,10 @@ impl Hle {
             ("DI_Release", hle_com_release as HleCallback),
             ("DI_CreateDevice", hle_dinput_create_device as HleCallback),
             ("DI_EnumDevices", hle_dinput_enum_devices as HleCallback),
-            ("DI_GetDeviceStatus", hle_dinput_get_device_status as HleCallback),
+            (
+                "DI_GetDeviceStatus",
+                hle_dinput_get_device_status as HleCallback,
+            ),
             ("DI_RunControlPanel", hle_ret_ok_12 as HleCallback),
             ("DI_Initialize", hle_ret_ok_12 as HleCallback),
         ];
@@ -4042,23 +4228,31 @@ fn callback_for_known(name: &str) -> Option<HleCallback> {
         "SetFileApisToANSI" => hle_set_file_apis_to_ansi,
         "SetFileApisToOEM" => hle_set_file_apis_to_oem,
         "MoveFileA" => hle_move_file_a,
+        "MoveFileW" => hle_move_file_w,
         "MoveFileExA" => hle_move_file_ex_a,
+        "MoveFileExW" => hle_move_file_ex_w,
         "CreateDirectoryA" => hle_create_directory_a,
+        "CreateDirectoryW" => hle_create_directory_w,
         "RemoveDirectoryA" => hle_remove_directory_a,
+        "RemoveDirectoryW" => hle_remove_directory_w,
         "SetFileAttributesA" => hle_set_file_attributes_a,
+        "SetFileAttributesW" => hle_set_file_attributes_w,
         "FindFirstFileA" => hle_find_first_file_a,
+        "FindFirstFileW" => hle_find_first_file_w,
         "FindFirstFileExW" => hle_find_first_file_ex_w,
         "FindNextFileA" => hle_find_next_file_a,
         "FindNextFileW" => hle_find_next_file_w,
         "FindClose" => hle_find_close,
         "GetFileAttributesA" => hle_get_file_attributes_a,
         "GetFileAttributesW" => hle_get_file_attributes_w,
+        "GetFileAttributesExA" => hle_get_file_attributes_ex_a,
         "GetFileAttributesExW" => hle_get_file_attributes_ex_w,
         "GetFullPathNameA" => hle_get_full_path_name_a,
         "GetFullPathNameW" => hle_get_full_path_name_w,
         "GetCurrentDirectoryA" => hle_get_current_directory_a,
         "GetCurrentDirectoryW" => hle_get_current_directory_w,
         "SetCurrentDirectoryA" => hle_set_current_directory_a,
+        "SetCurrentDirectoryW" => hle_set_current_directory_w,
         "WinExec" => hle_win_exec,
         "GetProcessAffinityMask" => hle_get_process_affinity_mask,
         "GetSystemDirectoryA" => hle_get_system_directory_a,
@@ -4077,8 +4271,12 @@ fn callback_for_known(name: &str) -> Option<HleCallback> {
         "UnmapViewOfFile" => hle_unmap_view_of_file,
         "CreateMutexA" => hle_create_mutex_a,
         "CreateMutexW" => hle_create_mutex_w,
+        "OpenMutexA" => hle_open_mutex_a,
+        "OpenMutexW" => hle_open_mutex_w,
         "CreateSemaphoreA" => hle_create_semaphore_a,
         "CreateSemaphoreW" => hle_create_semaphore_w,
+        "OpenSemaphoreA" => hle_open_semaphore_a,
+        "OpenSemaphoreW" => hle_open_semaphore_w,
         "GetModuleFileNameA" => hle_get_module_file_name_a,
         "GetModuleFileNameW" => hle_get_module_file_name_w,
         "GetCommandLineA" => hle_get_command_line_a,
@@ -4190,6 +4388,8 @@ fn callback_for_known(name: &str) -> Option<HleCallback> {
         "DuplicateHandle" => hle_duplicate_handle,
         "GetThreadContext" => hle_get_thread_context,
         "ResetEvent" => hle_reset_event,
+        "SetEvent" => hle_set_event,
+        "PulseEvent" => hle_pulse_event,
         "OutputDebugStringA" => hle_output_debug_string_a,
         "ClearCommBreak" => hle_clear_comm_break,
         "SetCommBreak" => hle_set_comm_break,
@@ -4274,28 +4474,33 @@ fn callback_for_known(name: &str) -> Option<HleCallback> {
         "OpenEventA" => hle_open_event_a,
         "OpenEventW" => hle_open_event_w,
         "WaitForSingleObject" => hle_wait_for_single_object,
+        "WaitForSingleObjectEx" => hle_wait_for_single_object_ex,
+        "WaitForMultipleObjects" => hle_wait_for_multiple_objects,
+        "WaitForMultipleObjectsEx" => hle_wait_for_multiple_objects_ex,
         "ReleaseMutex" => hle_release_mutex,
         "ReleaseSemaphore" => hle_release_semaphore,
         "Sleep" => hle_sleep,
+        "SwitchToThread" => hle_switch_to_thread,
+        "ResumeThread" => hle_resume_thread,
         "SleepEx" => hle_sleep_ex,
         "__getmainargs" => hle_crt_getmainargs,
         "__wgetmainargs" => hle_crt_wgetmainargs,
         "__initenv" => hle_crt_initenv,
+        "__p___initenv" => hle_crt_p_initenv,
+        "_beginthread" => hle_crt_beginthread,
+        "_beginthreadex" => hle_crt_beginthreadex,
+        "_endthread" => hle_crt_endthread,
+        "_endthreadex" => hle_crt_endthreadex,
+        "_errno" => hle_crt_errno,
+        "__doserrno" => hle_crt_doserrno,
+        "_initterm" => hle_crt_initterm,
         "__winitenv" => hle_crt_winitenv,
         "__p__commode" => hle_crt_p_commode,
         "__p__fmode" => hle_crt_p_fmode,
-        "__dllonexit"
-        | "__lconv_init"
-        | "__set_app_type"
-        | "__setusermatherr"
-        | "_c_exit"
-        | "_cexit"
-        | "_controlfp"
-        | "_fpreset"
-        | "_initterm"
-        | "_lock"
-        | "_unlock"
-        | "iswctype" => hle_crt_ret_zero,
+        "__dllonexit" | "__lconv_init" | "__set_app_type" | "__setusermatherr" | "_c_exit"
+        | "_cexit" | "_controlfp" | "_fpreset" | "_lock" | "_unlock" | "iswctype" => {
+            hle_crt_ret_zero
+        }
         "towupper" => hle_crt_towupper,
         "_amsg_exit" | "_exit" | "abort" | "exit" => hle_crt_exit,
         "_except_handler3" => hle_crt_except_handler3,
@@ -4353,10 +4558,12 @@ fn callback_for_known(name: &str) -> Option<HleCallback> {
         "fseek" => hle_crt_fseek,
         "ftell" => hle_crt_ftell,
         "fwrite" => hle_crt_fwrite,
+        "fputs" => hle_crt_fputs,
         "log" => hle_crt_log,
         "log10" => hle_crt_log10,
         "malloc" => hle_crt_malloc,
         "memcpy" => hle_crt_memcpy,
+        "memcmp" => hle_crt_memcmp,
         "memmove" => hle_crt_memmove,
         "memset" => hle_crt_memset,
         "modf" => hle_crt_modf,
@@ -4409,6 +4616,7 @@ fn callback_for_known(name: &str) -> Option<HleCallback> {
         "RegisterWindowMessageA" => hle_register_window_message_a,
         "RegisterWindowMessageW" => hle_register_window_message_w,
         "CharUpperA" => hle_char_upper_a,
+        "CharUpperW" => hle_char_upper_w,
         "EnumChildWindows" => hle_enum_child_windows,
         "EnableWindow" => hle_enable_window,
         "CheckRadioButton" => hle_check_radio_button,
@@ -4434,6 +4642,9 @@ fn callback_for_known(name: &str) -> Option<HleCallback> {
         "GetMessageA" => hle_get_message_a,
         "GetMessageW" => hle_get_message_w,
         "WaitMessage" => hle_wait_message,
+        "GetQueueStatus" => hle_get_queue_status,
+        "MsgWaitForMultipleObjects" => hle_msg_wait_for_multiple_objects,
+        "MsgWaitForMultipleObjectsEx" => hle_msg_wait_for_multiple_objects_ex,
         "TranslateMessage" => hle_translate_message,
         "TranslateAcceleratorA" => hle_translate_accelerator_a,
         "TranslateAcceleratorW" => hle_translate_accelerator_w,
@@ -4588,6 +4799,12 @@ fn callback_for_known(name: &str) -> Option<HleCallback> {
         "InterlockedFlushSList" => hle_interlocked_flush_slist,
         "InitializeCriticalSectionAndSpinCount" => hle_initialize_critical_section_and_spin_count,
         "InitializeCriticalSectionEx" => hle_initialize_critical_section_ex,
+        "InitializeCriticalSection" => hle_initialize_critical_section,
+        "EnterCriticalSection" => hle_enter_critical_section,
+        "TryEnterCriticalSection" => hle_try_enter_critical_section,
+        "LeaveCriticalSection" => hle_leave_critical_section,
+        "DeleteCriticalSection" => hle_delete_critical_section,
+        "SetCriticalSectionSpinCount" => hle_set_critical_section_spin_count,
         "NtSetInformationThread" | "ZwSetInformationThread" => hle_nt_set_information_thread,
         "CharUpperBuffA"
         | "GetConsoleMode"
@@ -4635,12 +4852,7 @@ fn callback_for_known(name: &str) -> Option<HleCallback> {
         "LoadImageA" => hle_load_image_a,
         "LoadImageW" => hle_load_image_w,
         "RealizePalette" => hle_realize_palette,
-        "DeleteCriticalSection"
-        | "EnterCriticalSection"
-        | "GetStdHandle"
-        | "InitializeCriticalSection"
-        | "LeaveCriticalSection"
-        | "SetEvent"
+        "GetStdHandle"
         | "SetUnhandledExceptionFilter"
         | "UnhandledExceptionFilter" => hle_ret_ok_4,
         "DeleteObject" => hle_delete_object,
@@ -4847,11 +5059,9 @@ fn callback_for_known(name: &str) -> Option<HleCallback> {
         "joySetCapture" => hle_joy_set_capture,
         "joyReleaseCapture" => hle_joy_release_capture,
         "waveOutSetVolume" => hle_ret_ok_8,
-        "waveOutClose"
-        | "waveOutPause"
-        | "waveOutRestart"
-        | "waveOutReset"
-        | "PropertySheetA" => hle_ret_ok_4,
+        "waveOutClose" | "waveOutPause" | "waveOutRestart" | "waveOutReset" | "PropertySheetA" => {
+            hle_ret_ok_4
+        }
         "waveOutPrepareHeader" | "waveOutUnprepareHeader" | "waveOutWrite" => hle_ret_ok_12,
         "Shell_NotifyIconA" => hle_shell_notify_icon_a,
         "SHGetSpecialFolderPathW" => hle_sh_get_special_folder_path_w,
@@ -4885,6 +5095,14 @@ fn hle_async_return(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
     let frame = emu.hle.pop_hle_callback_frame();
     if let Some(continuation) = frame.continuation {
         match continuation {
+            HleCallbackContinuation::SentMessage(frame) => {
+                finish_sent_message(emu, *frame);
+                return HleResult::Retn(0);
+            }
+            HleCallbackContinuation::Runtime(callbacks) => {
+                resume_runtime_callbacks(emu, *callbacks);
+                return HleResult::Retn(0);
+            }
             HleCallbackContinuation::CreateWindow(continuation) => {
                 dispatch_create_window_callback_after_async(emu, entry, continuation);
                 return HleResult::Retn(0);
@@ -5156,14 +5374,14 @@ fn hle_ok_this(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 mod hle_base_tests {
     use super::{
         hle_default, hle_dumb_stub, hle_stub_lookup, mouse_lparam, presentation_generation,
-        presentation_snapshot, FileBackend, FileReadResult, FileWriteResult, Handle, Hle,
+        presentation_snapshot, FileBackend, FileOpen, FileReadResult, FileWriteResult, Handle, Hle,
         HleControlKind, HleDelayTarget, HleEntry, HleMenu, HleMenuItem, HlePopupMenu,
-        HlePopupMenuItem, HleResult, HleWindow, VirtualOpen, WindowRect, DIALOG_BORDER,
-        DIALOG_TITLE_HEIGHT, MENU_BAR_HEIGHT, WS_CAPTION,
+        HlePopupMenuItem, HleResult, HleWindow, WindowRect, DIALOG_BORDER, DIALOG_TITLE_HEIGHT,
+        MENU_BAR_HEIGHT, WS_CAPTION,
     };
     use crate::cpu::Reg;
-    use crate::Emulator;
     use crate::memory::{Memory, PagePerm};
+    use crate::Emulator;
     use std::fs;
 
     #[test]
@@ -5244,9 +5462,6 @@ mod hle_base_tests {
         // Plain Win32 APIs fail with zero.
         let (_, _, value) = hle_stub_lookup("GetKerningPairsA").expect("GDI stub");
         assert_eq!(value, 0);
-        // Wait functions must not report WAIT_OBJECT_0.
-        let (_, _, value) = hle_stub_lookup("WaitForMultipleObjects").expect("wait stub");
-        assert_eq!(value, 0xffff_ffff);
         // Registry LSTATUS APIs must not report ERROR_SUCCESS.
         let (_, _, value) = hle_stub_lookup("RegOpenKeyTransactedW").expect("registry stub");
         assert_eq!(value, 2);
@@ -5369,8 +5584,8 @@ mod hle_base_tests {
         assert_eq!(hle.drive_type('C'), Some(3));
         assert!(!hle.drive_is_mounted('D'));
 
-        let h = match hle.open_virtual_file("file.txt", 0x8000_0000, 3) {
-            VirtualOpen::Opened(h) => h,
+        let h = match hle.open_file_handle("file.txt", 0x8000_0000, 3) {
+            FileOpen::Opened(h) => h,
             _ => panic!("virtual file did not open"),
         };
         match hle.handle_mut(h) {
@@ -5394,8 +5609,8 @@ mod hle_base_tests {
         assert!(hle.drive_is_mounted('D'));
         assert_eq!(hle.drive_type('D'), Some(5));
 
-        let h = match hle.open_virtual_file("D:\\file.txt", 0x8000_0000, 3) {
-            VirtualOpen::Opened(h) => h,
+        let h = match hle.open_file_handle("D:\\file.txt", 0x8000_0000, 3) {
+            FileOpen::Opened(h) => h,
             _ => panic!("aliased virtual file did not open"),
         };
         match hle.handle_mut(h) {
@@ -5412,8 +5627,8 @@ mod hle_base_tests {
         let mut hle = Hle::new();
         hle.enable_virtual_fs();
 
-        match hle.open_virtual_file("C:\\missing.dat", 0x8000_0000, 3) {
-            VirtualOpen::Failed(2) => {}
+        match hle.open_file_handle("C:\\missing.dat", 0x8000_0000, 3) {
+            FileOpen::Failed(2) => {}
             _ => panic!("missing virtual file did not report ERROR_FILE_NOT_FOUND"),
         }
     }
@@ -5441,17 +5656,17 @@ mod hle_base_tests {
         hle.add_virtual_file("C:\\Data\\Sub\\Nested.DAT", b"nested");
         hle.add_async_virtual_file("C:\\Data\\Async.BIN", 7, false);
 
-        let mut entries = hle.virtual_find_entries("c:\\data").unwrap();
+        let mut entries = hle.vfs.find_entries("c:\\data\\*").unwrap().entries;
         entries.sort_by_key(|entry| entry.name.clone());
 
         assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].name, "async.bin");
+        assert_eq!(entries[0].name, "Async.BIN");
         assert_eq!(entries[0].attrs, 0x80);
         assert_eq!(entries[0].size, 7);
-        assert_eq!(entries[1].name, "readme.txt");
+        assert_eq!(entries[1].name, "Readme.TXT");
         assert_eq!(entries[1].attrs, 0x80);
         assert_eq!(entries[1].size, 3);
-        assert_eq!(entries[2].name, "sub");
+        assert_eq!(entries[2].name, "Sub");
         assert_eq!(entries[2].attrs, 0x10);
     }
 
@@ -5460,8 +5675,8 @@ mod hle_base_tests {
         let mut hle = Hle::new();
         hle.add_async_virtual_file("C:\\Data\\Async.BIN", 4, true);
 
-        let h = match hle.open_virtual_file("C:\\Data\\Async.BIN", 0xc000_0000, 3) {
-            VirtualOpen::Opened(h) => h,
+        let h = match hle.open_file_handle("C:\\Data\\Async.BIN", 0xc000_0000, 3) {
+            FileOpen::Opened(h) => h,
             _ => panic!("async virtual file did not open"),
         };
 
@@ -5473,7 +5688,7 @@ mod hle_base_tests {
             },
             _ => panic!("unexpected handle type"),
         };
-        let read_id = hle.begin_vfs_read(&key, offset, len);
+        let read_id = hle.begin_vfs_read(h, &key, offset, len);
         assert_eq!(hle.pending_vfs_request_id(), read_id);
         assert_eq!(hle.pending_vfs_request_kind(), 1);
         assert_eq!(hle.pending_vfs_request_path(), b"c:\\data\\async.bin");
@@ -5491,8 +5706,7 @@ mod hle_base_tests {
             },
             _ => panic!("unexpected handle type"),
         };
-        hle.note_async_vfs_write(&key, offset, data.len());
-        let write_id = hle.begin_vfs_write(&key, offset, data);
+                let write_id = hle.begin_vfs_write(h, &key, offset, data);
         assert_eq!(hle.pending_vfs_request_kind(), 2);
         assert_eq!(hle.pending_vfs_request_offset(), 2);
         assert_eq!(hle.pending_vfs_request_len(), 3);
@@ -5500,10 +5714,10 @@ mod hle_base_tests {
 
         assert!(hle.complete_vfs_request(write_id, 0, 3, Vec::new()));
         assert!(hle.has_completed_vfs_request(write_id));
-        let entries = hle.virtual_find_entries("C:\\Data").unwrap();
+        let entries = hle.vfs.find_entries("C:\\Data\\*").unwrap().entries;
         let entry = entries
             .iter()
-            .find(|entry| entry.name == "async.bin")
+            .find(|entry| entry.name == "Async.BIN")
             .unwrap();
         assert_eq!(entry.size, 5);
     }
@@ -5640,6 +5854,7 @@ mod hle_base_tests {
 
     fn test_window(hwnd: u32, parent: u32, rect: WindowRect, style: u32) -> HleWindow {
         HleWindow {
+            thread: 0,
             hwnd,
             parent,
             id: 0,
@@ -5878,6 +6093,7 @@ mod hle_base_tests {
     fn top_level_mouse_messages_use_client_coordinates() {
         let mut hle = Hle::new();
         hle.register_window(HleWindow {
+            thread: 0,
             hwnd: 0x0002_0001,
             parent: 0,
             id: 0,
@@ -5918,6 +6134,7 @@ mod hle_base_tests {
     fn undecorated_top_level_mouse_messages_use_window_coordinates() {
         let mut hle = Hle::new();
         hle.register_window(HleWindow {
+            thread: 0,
             hwnd: 0x0002_0001,
             parent: 0,
             id: 0,
@@ -5955,6 +6172,7 @@ mod hle_base_tests {
     fn child_mouse_messages_use_child_client_coordinates() {
         let mut hle = Hle::new();
         hle.register_window(HleWindow {
+            thread: 0,
             hwnd: 0x0002_0001,
             parent: 0,
             id: 0,
@@ -5982,6 +6200,7 @@ mod hle_base_tests {
             ddraw_owned: false,
         });
         hle.register_window(HleWindow {
+            thread: 0,
             hwnd: 0x0002_0005,
             parent: 0x0002_0001,
             id: 7,
@@ -6009,7 +6228,10 @@ mod hle_base_tests {
             ddraw_owned: false,
         });
 
-        hle.post_mouse_button_down((10 + DIALOG_BORDER + 37) as u32, (20 + DIALOG_TITLE_HEIGHT + 49) as u32);
+        hle.post_mouse_button_down(
+            (10 + DIALOG_BORDER + 37) as u32,
+            (20 + DIALOG_TITLE_HEIGHT + 49) as u32,
+        );
 
         assert_eq!(hle.input_messages[0].hwnd, 0x0002_0005);
         assert_eq!(hle.input_messages[0].lparam, mouse_lparam(7, 9));
@@ -6019,6 +6241,7 @@ mod hle_base_tests {
     fn clicking_edit_control_focuses_keyboard_input() {
         let mut hle = Hle::new();
         hle.register_window(HleWindow {
+            thread: 0,
             hwnd: 0x0002_0001,
             parent: 0,
             id: 0,
@@ -6046,6 +6269,7 @@ mod hle_base_tests {
             ddraw_owned: false,
         });
         hle.register_window(HleWindow {
+            thread: 0,
             hwnd: 0x0002_0005,
             parent: 0x0002_0001,
             id: 7,
@@ -6115,7 +6339,7 @@ mod hle_base_tests {
 
         assert_eq!(hle.finish_async_callback(), 0x2222_2222);
         assert_eq!(hle.finish_async_callback(), 0x1111_1111);
-        assert_eq!(hle.finish_async_callback(), 0);
+        assert!(hle.hle_callback_stack.is_empty());
     }
 
     #[test]
@@ -6296,6 +6520,27 @@ mod hle_base_tests {
     }
 
     #[test]
+    fn user_timer_rearm_can_advance_the_next_service_deadline() {
+        let mut hle = Hle::new();
+        let later = hle.delay_target(100, 0);
+        hle.set_timer(0, 7, 0, 0, 0, later);
+        hle.pump_timers(10, 0);
+        assert!(hle.app_messages.is_empty());
+
+        let earlier = hle.delay_target(5, 0);
+        hle.set_timer(0, 7, 0, 10, 0, earlier);
+        hle.pump_timers(14, 0);
+        assert!(hle.app_messages.is_empty());
+        hle.pump_timers(15, 0);
+        assert_eq!(hle.app_messages.len(), 1);
+        assert_eq!(hle.app_messages[0].wparam, 7);
+        hle.kill_timer(0, 7);
+        hle.app_messages.clear();
+        hle.pump_timers(100, 0);
+        assert!(hle.app_messages.is_empty());
+    }
+
+    #[test]
     fn multimedia_timers_schedule_periodic_callbacks() {
         let mut hle = Hle::new();
 
@@ -6304,10 +6549,16 @@ mod hle_base_tests {
 
         assert_eq!(id, 1);
         assert!(hle.take_due_mm_timer(119, 0).is_none());
+        hle.activate_thread_messages(2);
+        assert!(hle.take_due_mm_timer(120, 0).is_none());
+        hle.activate_thread_messages(1);
         let due = hle.take_due_mm_timer(120, 0).unwrap();
         assert_eq!(due.id, id);
         assert_eq!(due.callback, 0x401f2d);
         assert_eq!(due.user, 0xfeed);
+        hle.push_async_cpu_callback_return(crate::cpu::Cpu::new());
+        hle.push_hle_callback_return(99);
+        assert_eq!(hle.finish_async_callback(), 99);
         assert!(hle.take_due_mm_timer(140, 0).is_none());
         assert_eq!(hle.finish_async_callback(), 0);
         assert!(hle.take_due_mm_timer(139, 0).is_none());

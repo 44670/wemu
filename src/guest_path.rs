@@ -10,18 +10,33 @@ pub struct GuestPath {
 
 impl GuestPath {
     pub fn resolve(raw: &str, cwd_drive: char, cwd_path: &str) -> Self {
+        Self::resolve_with_drive_cwd(raw, cwd_drive, |drive| {
+            if drive.eq_ignore_ascii_case(&cwd_drive) {
+                cwd_path
+            } else {
+                "\\"
+            }
+        })
+    }
+
+    /// Resolve DOS drive-relative names using the directory remembered for that drive.
+    pub fn resolve_with_drive_cwd<'a>(
+        raw: &str,
+        cwd_drive: char,
+        directory: impl FnOnce(char) -> &'a str,
+    ) -> Self {
         let path = raw.replace('/', "\\");
         let mut drive = cwd_drive.to_ascii_uppercase();
         let mut rest = path.as_str();
-        let absolute_drive = path.len() >= 2 && path.as_bytes()[1] == b':';
-        if absolute_drive {
+        let explicit_drive = path.len() >= 2 && path.as_bytes()[1] == b':';
+        if explicit_drive {
             drive = path.as_bytes()[0].to_ascii_uppercase() as char;
             rest = &path[2..];
         }
 
         let mut components = Vec::new();
-        if !rest.starts_with('\\') && !absolute_drive {
-            push_guest_components(&mut components, cwd_path);
+        if !rest.starts_with('\\') {
+            push_guest_components(&mut components, directory(drive));
         }
         push_guest_components(&mut components, rest);
 
@@ -104,10 +119,18 @@ mod tests {
     }
 
     #[test]
-    fn preserves_existing_drive_relative_behavior() {
+    fn drive_relative_paths_use_the_selected_drives_directory() {
         assert_eq!(
             GuestPath::resolve("D:file.txt", 'C', "\\Data").display_path(),
             "D:\\file.txt"
+        );
+        assert_eq!(
+            GuestPath::resolve("C:file.txt", 'C', "\\Data").display_path(),
+            "C:\\Data\\file.txt"
+        );
+        assert_eq!(
+            GuestPath::resolve_with_drive_cwd("D:file.txt", 'C', |_| "\\Media").display_path(),
+            "D:\\Media\\file.txt"
         );
     }
 

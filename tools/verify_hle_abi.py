@@ -58,6 +58,8 @@ CRT_INTERNAL_OR_DATA = {
     "_wcmdln",
 }
 BY_VALUE_ARG_BYTES = {
+    "LARGE_INTEGER": 8,
+    "ULARGE_INTEGER": 8,
     "POINT": 8,
     "POINTL": 8,
     "POINTS": 4,

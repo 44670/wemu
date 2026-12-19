@@ -1,5 +1,5 @@
 // LPVOID VirtualAlloc(LPVOID addr, SIZE_T size, DWORD type, DWORD protect)
-// Map a tracked 64K-aligned virtual region and zero the requested bytes.
+// Commit tracked virtual memory; new pages are zeroed and existing bytes survive.
 fn hle_virtual_alloc(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let requested = arg(emu, 0);
     let size = arg(emu, 1).max(1);
@@ -20,7 +20,6 @@ fn hle_virtual_alloc(emu: &mut Emulator, _: &HleEntry) -> HleResult {
             return HleResult::Retn(16);
         }
     };
-    emu.memory.memset(addr, 0, size).hle();
     trace_alloc!(
         "VirtualAlloc req={requested:08x} size={size:x} type={:08x} protect={protect:08x} -> {addr:08x}",
         arg(emu, 2)
@@ -84,7 +83,9 @@ fn hle_virtual_query(emu: &mut Emulator, _: &HleEntry) -> HleResult {
             emu.memory.write_u32(mbi, base).hle();
             emu.memory.write_u32(mbi + 4, region.base).hle();
             emu.memory.write_u32(mbi + 8, region.protect).hle();
-            emu.memory.write_u32(mbi + 12, (end - base).max(0x1000)).hle();
+            emu.memory
+                .write_u32(mbi + 12, (end - base).max(0x1000))
+                .hle();
             emu.memory.write_u32(mbi + 16, 0x1000).hle();
             emu.memory.write_u32(mbi + 20, region.protect).hle();
         } else {
@@ -158,11 +159,12 @@ fn hle_heap_free(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // LPVOID HeapReAlloc(HANDLE heap, DWORD flags, LPVOID ptr, SIZE_T size)
-// Allocate a replacement HLE block and copy the requested byte count best-effort.
+// Resize an HLE heap block, preserving the smaller of the old and new sizes.
 fn hle_heap_re_alloc(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let flags = arg(emu, 1);
     let old = arg(emu, 2);
     let size = arg(emu, 3).max(1);
+    let copy_len = emu.hle.alloc_size(old).unwrap_or(0).min(size);
     let ptr = emu
         .hle
         .alloc(&mut emu.memory, size, PagePerm::READ | PagePerm::WRITE)
@@ -171,7 +173,8 @@ fn hle_heap_re_alloc(emu: &mut Emulator, _: &HleEntry) -> HleResult {
         emu.memory.memset(ptr, 0, size).hle();
     }
     if old != 0 {
-        if let Ok(bytes) = emu.memory.read_bytes(old, size.min(4096) as usize) {
+        if copy_len != 0 {
+            let bytes = emu.memory.read_bytes(old, copy_len as usize).hle();
             emu.memory.write_bytes(ptr, &bytes).hle();
         }
         emu.hle.free_alloc(&mut emu.memory, old).hle();
@@ -226,20 +229,174 @@ fn hle_local_free(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // HLOCAL LocalReAlloc(HLOCAL mem, SIZE_T size, UINT flags)
-// Allocate a replacement block and copy the requested byte count best-effort.
+// Resize a local block, preserving existing bytes and honoring LMEM_ZEROINIT.
 fn hle_local_re_alloc(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let old = arg(emu, 0);
     let size = arg(emu, 1).max(1);
+    let flags = arg(emu, 2);
+    let copy_len = emu.hle.alloc_size(old).unwrap_or(0).min(size);
     let ptr = emu
         .hle
         .alloc(&mut emu.memory, size, PagePerm::READ | PagePerm::WRITE)
         .hle();
+    if (flags & 0x0040) != 0 {
+        emu.memory.memset(ptr, 0, size).hle();
+    }
     if old != 0 {
-        if let Ok(bytes) = emu.memory.read_bytes(old, size.min(4096) as usize) {
+        if copy_len != 0 {
+            let bytes = emu.memory.read_bytes(old, copy_len as usize).hle();
             emu.memory.write_bytes(ptr, &bytes).hle();
         }
         emu.hle.free_alloc(&mut emu.memory, old).hle();
     }
     ret(emu, ptr);
     HleResult::Retn(12)
+}
+
+#[cfg(test)]
+mod kernel_memory_tests {
+    use super::*;
+
+    const STACK: u32 = 0x0001_0000;
+
+    fn prepare() -> Emulator {
+        let mut emu = Emulator::new();
+        emu.memory
+            .map(STACK, PAGE_SIZE, PagePerm::READ | PagePerm::WRITE)
+            .unwrap();
+        emu.cpu.set_reg(Reg::Esp, STACK);
+        emu
+    }
+
+    fn call(emu: &mut Emulator, name: &str, args: &[u32]) -> u32 {
+        for (index, &value) in args.iter().enumerate() {
+            emu.memory
+                .write_u32(STACK + 4 + index as u32 * 4, value)
+                .unwrap();
+        }
+        let addr = emu.hle.resolve_import("kernel32.dll", name);
+        let entry = emu.hle.entry_at(addr).unwrap();
+        assert_eq!(
+            (entry.callback)(emu, &entry),
+            HleResult::Retn(args.len() as u32 * 4),
+            "{name} cleanup"
+        );
+        emu.cpu.reg(Reg::Eax)
+    }
+
+    fn check_realloc(local: bool) {
+        let mut emu = prepare();
+        let heap = call(&mut emu, "GetProcessHeap", &[]);
+        let old = if local {
+            call(&mut emu, "LocalAlloc", &[0, 8192])
+        } else {
+            call(&mut emu, "HeapAlloc", &[heap, 0, 8192])
+        };
+        let data: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        emu.memory.write_bytes(old, &data).unwrap();
+        let mut current = old;
+        for size in [12288, 6000] {
+            let resized = if local {
+                call(&mut emu, "LocalReAlloc", &[current, size, 0x02])
+            } else {
+                call(&mut emu, "HeapReAlloc", &[heap, 0, current, size])
+            };
+            assert_ne!(resized, 0);
+            let kept = data.len().min(size as usize);
+            assert_eq!(emu.memory.read_bytes(resized, kept).unwrap(), data[..kept]);
+            assert!(emu.hle.alloc_size(current).is_none());
+            current = resized;
+        }
+    }
+
+    #[test]
+    fn heap_realloc_preserves_large_blocks_on_growth_and_shrink() {
+        check_realloc(false);
+    }
+
+    #[test]
+    fn local_realloc_preserves_large_blocks_on_growth_and_shrink() {
+        check_realloc(true);
+    }
+
+    #[test]
+    fn realloc_zero_init_preserves_old_data_and_clears_reused_tail() {
+        for local in [false, true] {
+            for old_size in [4096, 8192] {
+                let mut emu = prepare();
+                let heap = call(&mut emu, "GetProcessHeap", &[]);
+                let old = if local {
+                    call(&mut emu, "LocalAlloc", &[0, old_size])
+                } else {
+                    call(&mut emu, "HeapAlloc", &[heap, 0, old_size])
+                };
+                emu.memory.memset(old, 0x5a, old_size).unwrap();
+                // Poison a freed destination so fresh native mmap zeroes cannot
+                // hide a missing zero-init operation in the reallocation API.
+                let spare = emu
+                    .hle
+                    .alloc(&mut emu.memory, 12288, PagePerm::READ | PagePerm::WRITE)
+                    .unwrap();
+                emu.memory.memset(spare, 0xa5, 12288).unwrap();
+                emu.hle.free_alloc(&mut emu.memory, spare).unwrap();
+                let resized = if local {
+                    call(&mut emu, "LocalReAlloc", &[old, 12288, 0x42])
+                } else {
+                    call(&mut emu, "HeapReAlloc", &[heap, 0x08, old, 12288])
+                };
+                let data = emu.memory.read_bytes(resized, 12288).unwrap();
+                assert!(data[..old_size as usize].iter().all(|&b| b == 0x5a));
+                assert!(data[old_size as usize..].iter().all(|&b| b == 0));
+            }
+        }
+    }
+
+    #[test]
+    fn virtual_commit_preserves_existing_pages_and_zeroes_recommitted_pages() {
+        for requested in [0, VIRTUAL_HIGH_BASE] {
+            let mut emu = prepare();
+            let base = call(&mut emu, "VirtualAlloc", &[requested, 0x10000, 0x3000, 4]);
+            assert_ne!(base, 0);
+            emu.memory.memset(base, 0x5a, 0x10000).unwrap();
+            assert_eq!(
+                call(&mut emu, "VirtualAlloc", &[base, 0x10000, 0x1000, 4]),
+                base
+            );
+            assert!(emu
+                .memory
+                .read_bytes(base, 0x10000)
+                .unwrap()
+                .iter()
+                .all(|&b| b == 0x5a));
+
+            assert_eq!(
+                call(&mut emu, "VirtualFree", &[base + 0x1000, 0x1000, 0x4000]),
+                1
+            );
+            // One unaligned commit spans both live data and a decommitted page.
+            assert_ne!(
+                call(&mut emu, "VirtualAlloc", &[base + 0x800, 0x2000, 0x1000, 4]),
+                0
+            );
+            let data = emu.memory.read_bytes(base, 0x10000).unwrap();
+            assert!(data[..0x1000].iter().all(|&b| b == 0x5a));
+            assert!(data[0x1000..0x2000].iter().all(|&b| b == 0));
+            assert!(data[0x2000..].iter().all(|&b| b == 0x5a));
+        }
+    }
+
+    #[test]
+    fn virtual_reallocation_zeroes_the_whole_new_page() {
+        let mut emu = prepare();
+        let base = call(&mut emu, "VirtualAlloc", &[0, 0x10000, 0x3000, 4]);
+        emu.memory.memset(base, 0xa5, 0x10000).unwrap();
+        assert_eq!(call(&mut emu, "VirtualFree", &[base, 0, 0x8000]), 1);
+        assert_eq!(call(&mut emu, "VirtualAlloc", &[base, 1, 0x3000, 4]), base);
+        assert!(emu
+            .memory
+            .read_bytes(base, PAGE_SIZE as usize)
+            .unwrap()
+            .iter()
+            .all(|&b| b == 0));
+    }
 }

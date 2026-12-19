@@ -83,6 +83,7 @@ Safari on iOS/iPadOS.
 - Native Win32 HLE for common Kernel32, USER, GDI, WinMM, DirectDraw, CRT, and COM calls.
 - GDI and DirectDraw calls run as host-side HLE code, avoiding a full guest Windows graphics stack for common 2D game paths.
 - Fastmem-style guest memory: guest addresses are directly usable inside a reserved host or wasm address range.
+- Release memory accessors inline unchecked host loads/stores for maximum performance; debug builds and explicit checked helpers provide guest-page validation.
 - No SoftMMU on the hot memory path. Normal guest loads and stores avoid per-access page-table dispatch, which removes a large source of emulator overhead.
 - Yield-based `wemu_run` scheduling lets the browser service async VFS I/O,
   parked waits, timeouts, and guest stops without blocking the event loop.
@@ -95,7 +96,7 @@ Safari on iOS/iPadOS.
 - 32-bit PE loading with import resolution and mounted drive paths.
 - i386 CPU interpreter for the user-space subset needed by target games.
 - USER/GDI, Kernel32, WinMM, DirectDraw, CRT, and COM HLE coverage for common game paths.
-- Yield-based live scheduler for async I/O, parked waits, timeouts, and guest stops.
+- Cooperative Win32 guest threads, synchronization objects, waits and asynchronous file operations.
 - Rust-owned guest path/VFS policy with native mounts, virtual ZIP files, async
   browser/Node file requests, and writable overlay behavior.
 - Snapshot-based browser and SDL2 presentation of guest client surfaces.
@@ -112,21 +113,8 @@ cargo build --release
 cargo build --release --features sdl2
 ```
 
-Build the wasm artifact:
-
-```bash
-cargo build --release --target wasm32-unknown-unknown
-```
-
-In the development checkout, which contains the separately published `web/`
-tree, this convenience command also copies the artifact into the frontend:
-
-```bash
-./build-wasm-release.sh
-```
-
-The public source snapshot intentionally does not contain `web/`; the hosted
-frontend is published independently.
+Build the browser module locally with `./build-wasm-release.sh`. See the
+[web frontend instructions](#web-frontend) for setup.
 
 ## Running
 
@@ -217,7 +205,7 @@ target/player/release/wemu --mount "C:=$game" --cmdline 'C:\GAME.EXE' \
   --max-insns 20000000 --aot-dir "$work/linux"
 ```
 
-Use `--target 3ds` in a separate output directory for the handheld. Copy only the ARM `GAME.wemu.aot` next to `GAME.EXE`. Uncovered code continues in the interpreter. The development checkout includes a detailed workflow in `AOT_GUIDE.md`.
+Use `--target 3ds` in a separate output directory for the handheld. Copy only the ARM `GAME.wemu.aot` next to `GAME.EXE`. Uncovered code continues in the interpreter. See the [AOT guide](AOT_GUIDE.md) for a complete example.
 
 Add `--llvm-cfg` to give LLVM explicit branches between hot blocks. All targets reuse the interpreter's Rust instruction and flag logic. The option needs `rustup component add llvm-tools` for Linux and Wasm, or `rustup component add --toolchain nightly llvm-tools` for 3DOS. Compilation runs entirely on the development host. The Wasm target currently supports standalone module tests.
 
@@ -225,25 +213,16 @@ Add `--llvm-cfg` to give LLVM explicit branches between hot blocks. All targets 
 
 ## Web Frontend
 
-The `web/` tree is part of the separate frontend deployment and is intentionally
-absent from the public source snapshot. In a development checkout that contains
-it, build wasm first:
+Build the module locally and serve just the website directory.
 
 ```bash
+rustup target add wasm32-unknown-unknown
 ./build-wasm-release.sh
+python3 -m http.server --bind 127.0.0.1 --directory web 8000
 ```
 
-Then serve the `web/` directory with any static HTTP server:
-
-```bash
-python3 -m http.server --directory web 8000
-```
-
-Open:
-
-```text
-http://127.0.0.1:8000/
-```
+Open [the local player](http://127.0.0.1:8000/player/). Git ignores generated
+Wasm binaries under `web/`.
 
 The browser frontend loads `./wemu.wasm` from `web/`, supports virtual ZIP
 mounting for game archives, and services Rust-issued async VFS requests from
@@ -276,24 +255,36 @@ screenshot request fails instead of using a raw backend framebuffer fallback.
 
 ## Testing
 
-Fast checks:
+For Rust implementation changes, these source-only commands check the build
+and embedded unit tests:
 
 ```bash
+cargo fmt --check
+git diff --check
 cargo check
 cargo test
-python3 tools/verify_hle_abi.py
-cargo check --features sdl2
-cargo check --release --target wasm32-unknown-unknown
-node --check tools/wemu-node.mjs
+cargo test --release
 ```
 
-The development checkout with the separate frontend tree also runs:
+Check shared Rust changes on the other targets:
 
 ```bash
-./build-wasm-release.sh
-node --check web/wemu.js
+cargo check --features sdl2
+cargo check --release --target wasm32-unknown-unknown
 ```
 
+For HLE implementation, ABI, or import changes:
+
+```bash
+python3 tools/verify_hle_abi.py
+python3 tools/gen_hle_stubs.py --check
+python3 tools/probe_hle_retns.py
+```
+
+See [Development](DEVELOPMENT.md) for the thread, storage and browser fixtures.
+Use the ignored `private/` directory for your own games, saves and input recordings.
+Create it locally with `mkdir -p private` after cloning. Keep emulator logs, traces
+and memory dumps out of commits and check reports for private paths before sharing.
 
 ## Compatibility Reports
 
@@ -306,7 +297,7 @@ Useful reports include:
 - Last printed stop reason and instruction count
 - Missing HLE report, crash report, or console output
 
-Keep reports focused on reusable Win32 behavior. Avoid game-specific hacks when
+Remove private paths, personal information, game files and guest memory before sharing a report. Keep reports focused on reusable Win32 behavior. Avoid game-specific hacks when
 describing or fixing compatibility issues.
 
 ## Credits

@@ -17,23 +17,21 @@ fn hle_get_module_handle_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // HMODULE LoadLibraryA(LPCSTR name)
-// Load a PE DLL image when available, otherwise return a fake module handle.
+// Decode ANSI and run serialized PE initialization before returning the module.
 fn hle_load_library_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let name_addr = arg(emu, 0);
-    let name = emu.memory.cstr_lossy(name_addr, 260).hle();
-    let h = load_library_common(emu, &name);
-    ret(emu, h);
-    HleResult::Retn(4)
+    let name = read_file_path_a(emu, arg(emu, 0));
+    match load_library_runtime(emu, name, 0, 4) {
+        Some(wait) => HleResult::Wait(wait), None => HleResult::Retn(4),
+    }
 }
 
 // HMODULE LoadLibraryExA(LPCSTR name, HANDLE file, DWORD flags)
-// Load a PE DLL image like LoadLibraryA while ignoring unsupported flags.
+// Share serialized loading while resource-only mappings skip guest initialization.
 fn hle_load_library_ex_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let name_addr = arg(emu, 0);
-    let name = emu.memory.cstr_lossy(name_addr, 260).hle();
-    let h = load_library_common(emu, &name);
-    ret(emu, h);
-    HleResult::Retn(12)
+    let name = read_file_path_a(emu, arg(emu, 0));
+    match load_library_runtime(emu, name, arg(emu, 2), 12) {
+        Some(wait) => HleResult::Wait(wait), None => HleResult::Retn(12),
+    }
 }
 
 // HINSTANCE LoadModule(LPCSTR name, LPVOID parameter_block)
@@ -284,23 +282,21 @@ fn hle_get_module_handle_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // HMODULE LoadLibraryW(LPCWSTR name)
-// Load a PE DLL image when available, otherwise return a fake module handle.
+// Decode UTF-16 and run serialized PE initialization before returning the module.
 fn hle_load_library_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let name_addr = arg(emu, 0);
-    let name = emu.memory.utf16z_lossy(name_addr, 260).hle();
-    let h = load_library_common(emu, &name);
-    ret(emu, h);
-    HleResult::Retn(4)
+    let name = read_file_path_w(emu, arg(emu, 0));
+    match load_library_runtime(emu, name, 0, 4) {
+        Some(wait) => HleResult::Wait(wait), None => HleResult::Retn(4),
+    }
 }
 
 // HMODULE LoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags)
-// Load a PE DLL image like LoadLibraryW while ignoring unsupported flags.
+// Decode UTF-16 and share loading policy with the ANSI and ordinary forms.
 fn hle_load_library_ex_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let name_addr = arg(emu, 0);
-    let name = emu.memory.utf16z_lossy(name_addr, 260).hle();
-    let h = load_library_common(emu, &name);
-    ret(emu, h);
-    HleResult::Retn(12)
+    let name = read_file_path_w(emu, arg(emu, 0));
+    match load_library_runtime(emu, name, arg(emu, 2), 12) {
+        Some(wait) => HleResult::Wait(wait), None => HleResult::Retn(12),
+    }
 }
 
 // BOOL GetModuleHandleExW(DWORD flags, LPCWSTR name, HMODULE *module)
@@ -430,6 +426,7 @@ fn load_library_common(emu: &mut Emulator, name: &str) -> u32 {
                 Ok(image) => {
                     let h = image.image_base;
                     emu.hle.module_images.insert(h, image);
+                    emu.hle.module_load_order.push(h);
                     register_module_aliases(emu, h, name);
                     register_module_aliases(emu, h, &load_name);
                     if let Some(file_name) = key.rsplit('\\').next() {
@@ -458,6 +455,7 @@ fn load_library_common(emu: &mut Emulator, name: &str) -> u32 {
                 Ok(image) => {
                     let h = image.image_base;
                     emu.hle.module_images.insert(h, image);
+                    emu.hle.module_load_order.push(h);
                     register_module_aliases(emu, h, name);
                     register_module_aliases(emu, h, &load_name);
                     if let Some(file_name) = path.file_name().and_then(|s| s.to_str()) {

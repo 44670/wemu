@@ -45,6 +45,7 @@ fn hle_show_window(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
         let mut messages = Vec::with_capacity(3);
         if old_active == 0 {
             messages.push(Message {
+                thread: 0,
                 hwnd,
                 msg: WM_ACTIVATEAPP,
                 wparam: 1,
@@ -52,6 +53,7 @@ fn hle_show_window(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
             });
         }
         messages.push(Message {
+            thread: 0,
             hwnd,
             msg: WM_ACTIVATE,
             wparam: WA_ACTIVE,
@@ -62,6 +64,7 @@ fn hle_show_window(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
             // games poll and discard posted messages while waiting for their
             // first active window, so these callbacks must run before returning.
             messages.push(Message {
+                thread: 0,
                 hwnd,
                 msg: WM_SETFOCUS,
                 wparam: old_focus,
@@ -100,7 +103,7 @@ fn hle_post_message_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // BOOL PostThreadMessageA(DWORD threadId, UINT msg, WPARAM w, LPARAM l)
-// Queue a message without an HWND for the single emulated GUI thread.
+// Queue an HWND-less message only after the target thread has created a USER queue.
 fn hle_post_thread_message_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     post_thread_message_impl(emu, "PostThreadMessageA");
     HleResult::Retn(16)
@@ -135,21 +138,40 @@ fn post_message_impl(emu: &mut Emulator, source: &'static str) {
         }
     }
     let message = Message {
+        thread: if hwnd == 0 { emu.current_thread_id() } else { 0 },
         hwnd,
         msg,
         wparam,
         lparam,
     };
-    emu.hle.app_messages.push(message);
-    emu.hle.note_queued_message(source, message);
+    if hwnd == 0xffff {
+        let mut targets: Vec<_> = emu.hle.windows.values().filter(|window| window.parent == 0 && post_message_target_valid(emu, window.hwnd)).map(|window| window.hwnd).collect();
+        targets.sort_unstable();
+        for hwnd in targets {
+            let message = Message { hwnd, ..message };
+            emu.hle.app_messages.push(message);
+            emu.hle.note_queued_message(source, message);
+        }
+    } else {
+        emu.hle.app_messages.push(message);
+        emu.hle.note_queued_message(source, message);
+    }
     ret(emu, 1);
 }
 
 fn post_thread_message_impl(emu: &mut Emulator, source: &'static str) {
+    let thread = arg(emu, 0);
+    if emu.hle.message_queue(thread).is_none()
+        || !emu.thread_index(thread).is_some_and(|index| emu.hle_tasks[index].exit_code.is_none()) {
+        emu.hle.last_error = 1444; // ERROR_INVALID_THREAD_ID, including no USER queue.
+        ret(emu, 0);
+        return;
+    }
     let msg = arg(emu, 1);
     let wparam = arg(emu, 2);
     let lparam = arg(emu, 3);
     let message = Message {
+        thread,
         hwnd: 0,
         msg,
         wparam,
@@ -905,8 +927,15 @@ fn system_parameters_info_impl(emu: &mut Emulator) {
 // BOOL GetMessageA(MSG *msg, HWND hwnd, UINT min, UINT max)
 // Block cooperatively until a queued message or frontend stop exists.
 fn hle_get_message_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    emu.hle.ensure_message_queue(emu.current_thread_id());
+    if service_current_sent_message(emu) { return HleResult::Retn(16); }
     let out = arg(emu, 0);
     let filter = MessageFilter::new(arg(emu, 1), arg(emu, 2), arg(emu, 3));
+    if emu.memory.check_range(out, 28, "write").is_err() {
+        emu.hle.last_error = ERROR_NOACCESS;
+        ret(emu, u32::MAX);
+        return HleResult::Retn(16);
+    }
 
     if !emu.hle.has_matching_message(filter) {
         emu.poll_frontend_events_no_timers().hle();
@@ -943,6 +972,7 @@ fn poll_message(
     input_source: &'static str,
     app_source: &'static str,
 ) -> Option<Message> {
+    emu.hle.acknowledge_message_queue(0x1dff);
     let queued = emu.hle.matching_queued_message(filter)?;
     let source = match queued.kind {
         MessageQueueKind::Input => input_source,
@@ -965,6 +995,7 @@ fn poll_message(
 fn hle_post_quit_message(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     let code = arg(emu, 0);
     let message = Message {
+        thread: emu.current_thread_id(),
         hwnd: 0,
         msg: 0x0012, // WM_QUIT
         wparam: code,
@@ -1480,6 +1511,7 @@ fn hle_destroy_window(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     render_hle_windows(emu);
     if proc != 0 {
         let message = Message {
+            thread: 0,
             hwnd,
             msg: 0x0002,
             wparam: 0,
@@ -2089,8 +2121,9 @@ fn hle_get_double_click_time(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // LRESULT SendMessageA(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
-// Emulate common ANSI window messages with tracked window text state.
-fn hle_send_message_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+// Deliver to the owning guest WndProc, or handle an ANSI built-in control message.
+fn hle_send_message_a(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
+    if let Some(result) = send_guest_message(emu, entry, false) { return result; }
     let hwnd = arg(emu, 0);
     let msg = arg(emu, 1);
     let wparam = arg(emu, 2);
@@ -2124,6 +2157,7 @@ fn hle_send_message_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
             dispatch_tracked_control_message(
                 emu,
                 Message {
+                    thread: 0,
                     hwnd,
                     msg,
                     wparam,
@@ -2148,8 +2182,9 @@ fn hle_send_message_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 }
 
 // LRESULT SendMessageW(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
-// Emulate common edit/status messages with conservative return values.
-fn hle_send_message_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+// Deliver to the owning guest WndProc, or handle a UTF-16 built-in control message.
+fn hle_send_message_w(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
+    if let Some(result) = send_guest_message(emu, entry, true) { return result; }
     let hwnd = arg(emu, 0);
     let msg = arg(emu, 1);
     let wparam = arg(emu, 2);
@@ -2185,6 +2220,7 @@ fn hle_send_message_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
             dispatch_tracked_control_message(
                 emu,
                 Message {
+                    thread: 0,
                     hwnd,
                     msg,
                     wparam,
@@ -2891,6 +2927,7 @@ fn create_window_ex_common(emu: &mut Emulator, entry: &HleEntry, wide: bool) -> 
         rect.bottom,
     );
     emu.hle.register_window(HleWindow {
+        thread: 0,
         hwnd,
         parent,
         id,
@@ -3312,6 +3349,7 @@ fn dispatch_window_proc_callback(
         entry,
         proc,
         Message {
+            thread: 0,
             hwnd,
             msg,
             wparam,
@@ -3622,6 +3660,7 @@ fn queue_paint_message(emu: &mut Emulator, hwnd: u32, source: &'static str) {
         return;
     }
     let message = Message {
+        thread: 0,
         hwnd,
         msg: 0x000f,
         wparam: 0,
@@ -3658,7 +3697,9 @@ fn window_is_descendant(emu: &Emulator, mut child: u32, ancestor: u32) -> bool {
 
 fn post_message_target_valid(emu: &Emulator, hwnd: u32) -> bool {
     const HWND_BROADCAST: u32 = 0x0000_ffff;
-    hwnd == 0 || hwnd == HWND_BROADCAST || emu.hle.window(hwnd).is_some()
+    hwnd == 0 || hwnd == HWND_BROADCAST || emu.hle.window(hwnd).is_some_and(|window| {
+        emu.thread_index(window.thread).is_some_and(|index| emu.hle_tasks[index].exit_code.is_none())
+    })
 }
 
 fn topmost_child_window(emu: &Emulator, parent: u32) -> Option<u32> {
@@ -3759,6 +3800,7 @@ fn queue_size_message(emu: &mut Emulator, hwnd: u32, source: &'static str) {
     let width = right.saturating_sub(left).max(0) as u32;
     let height = bottom.saturating_sub(top).max(0) as u32;
     let message = Message {
+        thread: 0,
         hwnd,
         msg: 0x0005, // WM_SIZE
         wparam: 0,

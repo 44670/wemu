@@ -116,6 +116,26 @@ fn hle_crt_initenv(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     HleResult::Retn(0)
 }
 
+// char ***__cdecl __p___initenv(void)
+// Return the same address exported by the CRT's __initenv data import.
+fn hle_crt_p_initenv(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    if emu.hle.crt_initenv == 0 {
+        emu.hle.crt_initenv = emu.hle.alloc_private(&mut emu.memory, 4, PagePerm::READ | PagePerm::WRITE).hle();
+    }
+    ret(emu, emu.hle.crt_initenv);
+    HleResult::Retn(0)
+}
+
+// int __cdecl memcmp(const void *left, const void *right, size_t length)
+// Compare guest byte ranges using unsigned byte ordering.
+fn hle_crt_memcmp(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    let length = arg(emu, 2) as usize;
+    let left = emu.memory.read_bytes_checked(arg(emu, 0), length).hle();
+    let right = emu.memory.read_bytes_checked(arg(emu, 1), length).hle();
+    ret(emu, ord_to_crt(left.cmp(&right)) as u32);
+    HleResult::Retn(0)
+}
+
 // wchar_t **__winitenv(void)
 // Return a null wide environment pointer for CRT startup.
 fn hle_crt_winitenv(emu: &mut Emulator, _: &HleEntry) -> HleResult {
@@ -177,7 +197,7 @@ fn hle_crt_exit(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
         arg(emu, 0)
     };
     ret(emu, code);
-    emu.stopped = Some(StopReason::ExitProcess(code));
+    begin_process_exit(emu, code);
     HleResult::Retn(0)
 }
 
@@ -433,19 +453,19 @@ fn hle_crt_strnicmp(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 // FILE *fopen(const char *path, const char *mode)
 // Open a guest path as a CRT stream backed by the existing file-handle table.
 fn hle_crt_fopen(emu: &mut Emulator, _: &HleEntry) -> HleResult {
-    let raw = emu.memory.cstr_lossy(arg(emu, 0), 1024).hle();
     let mode = emu.memory.cstr_lossy(arg(emu, 1), 16).hle();
     let (access, creation, append) = crt_file_open_mode(&mode);
-    let h = open_compat_file(emu, &raw, access, creation);
-    if h == INVALID_HANDLE_VALUE {
-        ret(emu, 0);
-        return HleResult::Retn(0);
-    }
+    let opened = match read_file_path_a(emu, arg(emu, 0)) {
+        Ok(raw) => emu.hle.open_file_handle(&raw, access, creation),
+        Err(error) => FileOpen::Failed(error),
+    };
     if append {
-        seek_crt_stream(emu, h, 0, 2);
+        if let FileOpen::Opened(handle) = opened {
+            seek_crt_stream(emu, handle, 0, 2);
+        }
+        // Pending OPEN_ALWAYS creates an empty stream, whose end is already zero.
     }
-    ret(emu, h);
-    HleResult::Retn(0)
+    finish_file_open(emu, opened, 0, 0, VfsMutationOutput::None)
 }
 
 // int fclose(FILE *stream)
@@ -460,6 +480,7 @@ fn hle_crt_fclose(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 // size_t fread(void *dst, size_t size, size_t count, FILE *stream)
 // Read complete items from a CRT stream backed by an emulated file handle.
 fn hle_crt_fread(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    if let Some(wait) = wait_for_file_idle(emu, arg(emu, 3)) { return wait; }
     let dst = arg(emu, 0);
     let size = arg(emu, 1);
     let count = arg(emu, 2);
@@ -469,16 +490,29 @@ fn hle_crt_fread(emu: &mut Emulator, _: &HleEntry) -> HleResult {
         ret(emu, 0);
         return HleResult::Retn(0);
     }
+    if emu
+        .memory
+        .check_range(dst, bytes as usize, "write")
+        .is_err()
+    {
+        return_file_result(emu, Err(ERROR_NOACCESS), 0);
+        return HleResult::Retn(0);
+    }
     let mut tmp = vec![0; bytes as usize];
     let read = match emu.hle.handle_mut(stream) {
         Some(Handle::File(file)) => match file.read(&mut tmp) {
-            FileReadResult::Ready(result) => result.map_err(Error::Io).hle(),
+            FileReadResult::Ready(Ok(count)) => count,
+            FileReadResult::Ready(Err(error)) => {
+                let error = vfs_io_error(&error, Path::new(&file.key));
+                return_file_result(emu, Err(error), 0);
+                return HleResult::Retn(0);
+            }
             FileReadResult::Pending { key, offset, len } => {
                 if len == 0 {
                     ret(emu, 0);
                     return HleResult::Retn(0);
                 }
-                let request_id = emu.hle.begin_vfs_read(&key, offset, len);
+                let request_id = emu.hle.begin_vfs_read(stream, &key, offset, len);
                 return HleResult::Wait(HleWaitState::VfsRead {
                     request_id,
                     buf: dst,
@@ -493,7 +527,7 @@ fn hle_crt_fread(emu: &mut Emulator, _: &HleEntry) -> HleResult {
         _ => 0,
     };
     if read != 0 {
-        emu.memory.write_bytes(dst, &tmp[..read]).hle();
+        emu.memory.write_bytes_checked(dst, &tmp[..read]).hle();
     }
     ret(emu, (read as u32) / size);
     HleResult::Retn(0)
@@ -502,6 +536,7 @@ fn hle_crt_fread(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 // int fseek(FILE *stream, long offset, int origin)
 // Seek a CRT stream and return zero on success.
 fn hle_crt_fseek(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    if let Some(wait) = wait_for_file_idle(emu, arg(emu, 0)) { return wait; }
     let stream = arg(emu, 0);
     let offset = arg(emu, 1) as i32 as i64;
     let origin = arg(emu, 2);
@@ -513,6 +548,7 @@ fn hle_crt_fseek(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 // long ftell(FILE *stream)
 // Return the current byte offset of a CRT stream.
 fn hle_crt_ftell(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    if let Some(wait) = wait_for_file_idle(emu, arg(emu, 0)) { return wait; }
     let stream = arg(emu, 0);
     let pos = seek_crt_stream(emu, stream, 0, 1).unwrap_or(-1);
     ret(emu, pos as u32);
@@ -1136,6 +1172,53 @@ fn hle_crt_putchar(emu: &mut Emulator, _: &HleEntry) -> HleResult {
     HleResult::Retn(0)
 }
 
+// int __cdecl fputs(const char *text, FILE *stream)
+// Write a checked byte string, preserving asynchronous file-write completion.
+fn hle_crt_fputs(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    if let Some(wait) = wait_for_file_idle(emu, arg(emu, 1)) { return wait; }
+    let pointer = arg(emu, 0);
+    let stream = arg(emu, 1);
+    let data = (|| -> VfsResult<Vec<u8>> {
+        let mut data = Vec::new();
+        for offset in 0..0x1000_0000u32 {
+            let address = pointer.checked_add(offset).ok_or(ERROR_NOACCESS)?;
+            emu.memory.check_range(address, 1, "read").map_err(|_| ERROR_NOACCESS)?;
+            let byte = emu.memory.read_u8(address).map_err(|_| ERROR_NOACCESS)?;
+            if byte == 0 { return Ok(data); }
+            data.push(byte);
+        }
+        Err(ERROR_NOACCESS)
+    })();
+    let data = match data {
+        Ok(data) => data,
+        Err(error) => {
+            return_file_result(emu, Err(error), u32::MAX);
+            return HleResult::Retn(0);
+        }
+    };
+    let expected = data.len();
+    let result = match emu.hle.handle_mut(stream) {
+        Some(Handle::File(file)) => match file.write(data) {
+            FileWriteResult::Ready(result) => result.map_err(|error| vfs_io_error(&error, Path::new(&file.key))),
+            FileWriteResult::Pending { key, offset, data } => {
+                let request_id = emu.hle.begin_vfs_write(stream, &key, offset, data);
+                return HleResult::Wait(HleWaitState::VfsWrite {
+                    request_id, written_out: 0, minimum_written: expected as u32, ret_transferred: true, ret_item_size: 1,
+                    fail_value: u32::MAX, arg_bytes: 0,
+                });
+            }
+        },
+        _ => Ok(write_crt_stream(emu, stream, &data)),
+    };
+    let result = result.and_then(|written| {
+        if written != expected { return Err(29); }
+        if written != 0 { emu.hle.note_file_write(stream); }
+        Ok(written as u32)
+    });
+    return_file_result(emu, result, u32::MAX);
+    HleResult::Retn(0)
+}
+
 // int fputc(int ch, FILE *stream)
 // Append one byte to CRT output and ignore the fake stream.
 fn hle_crt_fputc(emu: &mut Emulator, _: &HleEntry) -> HleResult {
@@ -1149,26 +1232,43 @@ fn hle_crt_fputc(emu: &mut Emulator, _: &HleEntry) -> HleResult {
 // size_t fwrite(const void *ptr, size_t size, size_t count, FILE *stream)
 // Append raw bytes to CRT output and return the written item count.
 fn hle_crt_fwrite(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+    if let Some(wait) = wait_for_file_idle(emu, arg(emu, 3)) { return wait; }
     let ptr = arg(emu, 0);
     let size = arg(emu, 1);
     let count = arg(emu, 2);
     let stream = arg(emu, 3);
     let bytes = size.saturating_mul(count);
     if ptr != 0 && bytes != 0 {
-        let data = emu.memory.read_bytes(ptr, bytes as usize).hle();
+        let data = match emu.memory.read_bytes_checked(ptr, bytes as usize) {
+            Ok(data) => data,
+            Err(_) => {
+                return_file_result(emu, Err(ERROR_NOACCESS), 0);
+                return HleResult::Retn(0);
+            }
+        };
         match emu.hle.handle_mut(stream) {
             Some(Handle::File(file)) => match file.write(data) {
                 FileWriteResult::Ready(result) => {
-                    let written = result.map_err(Error::Io).hle();
+                    let written = match result {
+                        Ok(count) => count,
+                        Err(error) => {
+                            let error = vfs_io_error(&error, Path::new(&file.key));
+                            return_file_result(emu, Err(error), 0);
+                            return HleResult::Retn(0);
+                        }
+                    };
+                    if written != 0 {
+                        emu.hle.note_file_write(stream);
+                    }
                     ret(emu, (written as u32) / size);
                     return HleResult::Retn(0);
                 }
                 FileWriteResult::Pending { key, offset, data } => {
-                    emu.hle.note_async_vfs_write(&key, offset, data.len());
-                    let request_id = emu.hle.begin_vfs_write(&key, offset, data);
+                    let request_id = emu.hle.begin_vfs_write(stream, &key, offset, data);
                     return HleResult::Wait(HleWaitState::VfsWrite {
                         request_id,
                         written_out: 0,
+                        minimum_written: 0,
                         ret_transferred: true,
                         ret_item_size: size,
                         fail_value: 0,
